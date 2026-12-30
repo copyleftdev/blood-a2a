@@ -1,0 +1,685 @@
+/// The task book: every task the agent has, in memory, with the rules of their lives.
+///
+/// Three parties use it. A request opens a task or a new turn of one, and holds a [[Ticket]] to
+/// read what follows. The agent's code gets a [[Job]] and reports with [[Book.status]],
+/// [[Book.artifact]] or [[Book.reply]]. The host takes the jobs to run and the webhooks to call.
+namespace a2a
+
+/// Whose task it is. A caller only ever sees tasks of its own scope.
+@derive(Eq, Show)
+pub struct Scope {
+    /// Who is calling, as the host established it. Empty when nobody signed in.
+    pub caller: str = ""
+    /// The tenant named in the request.
+    pub tenant: str = ""
+}
+
+/// Bounds on what the book holds. The defaults are chosen, not measured: set them to your memory.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// When full, the finished task that changed longest ago makes room.
+    pub max_tasks: u64 = 10_000
+    pub max_webhooks_per_task: u64 = 16
+    /// User messages waiting for the agent to finish an earlier turn of the same task.
+    pub max_queue_per_task: u64 = 16
+}
+
+/// One user message for the agent to work on.
+@derive(Eq, Show)
+pub struct Job {
+    pub task_id: str
+    pub context_id: str
+    /// 1 for the message that opened the task, 2 for the next one, and so on.
+    pub turn: u64
+    pub message: Message
+    pub scope: Scope
+    /// The media types the client asked for. Empty when it didn't say.
+    pub accepted_output_modes: Vec<str> = []
+    /// The request's metadata, as JSON.
+    pub metadata: str = ""
+    /// The extensions the client declared, as URIs.
+    pub extensions: Vec<str> = []
+}
+
+/// One webhook call to make: an HTTP POST of `body` to `url`.
+@derive(Eq, Show)
+pub struct Delivery {
+    pub task_id: str
+    pub config_id: str
+    pub url: str
+    /// Header names and values, besides `Content-Type: application/a2a+json`.
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+/// What an event means for the streams that carry it.
+@derive(Copy, Eq, Show)
+priv enum Flow { Goes, Pauses, Ends }
+
+priv struct Event {
+    /// A [[StreamResponse]] as JSON. Encoded once, so every stream carries the same bytes.
+    text: str
+    flow: Flow
+    turn: u64
+    is_task: bool = false
+}
+
+priv struct Entry {
+    task: Task
+    scope: Scope
+    /// When the status last changed, in Unix milliseconds.
+    at: u64
+    /// Grows with every new task. Breaks ties between equal times.
+    seq: u64
+    /// False until the agent's first report. An agent that answers with a message never shows it.
+    shown: bool = false
+    /// The agent answered with a message, so this never became a task.
+    direct: bool = false
+    /// Events that open tickets may still need. The first one is number `dropped`.
+    events: Vec<Event> = []
+    dropped: u64 = 0
+    readers: u64 = 0
+    /// The last turn accepted, and the turn the agent is on (0 when idle).
+    turn: u64 = 1
+    running: u64 = 0
+    /// The last turn the agent was given.
+    started: u64 = 0
+    queue: Vec<Job> = []
+    webhooks: Vec<TaskPushNotificationConfig> = []
+}
+
+@derive(std.Default)
+priv struct Outbox {
+    jobs: Vec<Job> = []
+    deliveries: Vec<Delivery> = []
+}
+
+pub struct Book {
+    priv entries: Map<str, Entry>
+    priv out: Outbox
+    priv limits: Limits
+    priv seed: [u8; 32]
+    priv count: u64
+}
+
+/// A place in a task's events, held by one request until [[Book.close]].
+pub struct Ticket {
+    pub task_id: str
+    /// The request's own turn. An earlier turn that stops for input doesn't answer this request.
+    priv turn: u64
+    /// What a stream says first when it joins a task under way: the task as it was then.
+    priv first: str = ""
+    /// The next event to read.
+    priv next: u64 = 0
+    /// Whether to follow every event, or to wait for the outcome.
+    pub stream: bool
+    priv until_end: bool = false
+    priv now: bool = false
+    priv history_length: Option<i32> = .None
+    priv done: bool = false
+}
+
+/// What a ticket has to say.
+@derive(Eq, Show)
+pub enum Step {
+    /// Nothing yet.
+    Wait
+    /// JSON for the client: a [[StreamResponse]], or a [[SendMessageResponse]] for a ticket that
+    /// doesn't stream. After `last` there is nothing more.
+    Send { text: str, last: bool }
+    /// It's over.
+    End
+}
+
+/// `seed` makes the ids unguessable: take 32 fresh random bytes each time the program starts.
+pub fn Book.new(seed: [u8; 32], limits: Limits = Limits {}) -> Book {
+    Book { entries: Map.new(), out: Outbox {}, limits, seed, count: 0 }
+}
+
+/// How many tasks it holds.
+pub fn Book.len(b: Book) -> u64 { b.entries.len() }
+
+/// A new id, shaped like a random UUID.
+pub fn Book.new_id(mut b: Book) -> str {
+    b.count += 1
+    let h = std.enc.hex_str(std.crypto.hmac_sha256(b.seed, std.bytes.of_str("${b.count}")))
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..32]}"
+}
+
+/// The user messages to hand to the agent, in order. They are the caller's from here.
+pub fn Book.take_jobs(mut b: Book) -> Vec<Job> { std.mem.take(mut b.out.jobs) }
+
+/// The webhook calls to make, in order. They are the caller's from here.
+pub fn Book.take_deliveries(mut b: Book) -> Vec<Delivery> { std.mem.take(mut b.out.deliveries) }
+
+priv fn webhook_call(c: TaskPushNotificationConfig, body: str) -> Delivery {
+    let headers: Vec<(str, str)> = []
+    if c.authentication is .Some(a) {
+        headers.push(("Authorization", "${a.scheme} ${a.credentials}".trim()))
+    }
+    // The protocol doesn't name this header. This is the one the A2A project's own SDKs use.
+    if !c.token.is_empty() { headers.push(("X-A2A-Notification-Token", c.token.clone())) }
+    Delivery { task_id: c.task_id.clone(), config_id: c.id.clone(), url: c.url.clone(), headers, body: body.clone() }
+}
+
+priv fn Entry.emit(mut e: Entry, mut out: Outbox, r: StreamResponse, flow: Flow) {
+    let text = std.json.encode(r)
+    for c in e.webhooks { out.deliveries.push(webhook_call(c, text)) }
+    if e.readers == 0 {
+        e.dropped += 1
+        return
+    }
+    e.events.push(Event { text, flow, turn: e.started, is_task: r.task is .Some(_) })
+}
+
+priv fn Entry.show(mut e: Entry, mut out: Outbox) {
+    if e.shown { return }
+    e.shown = true
+    let task = e.task.clone()
+    e.emit(mut out, StreamResponse { task: .Some(task) }, .Goes)
+}
+
+priv fn Entry.set_status(mut e: Entry, mut out: Outbox, state: TaskState, move message: Option<Message>, now: u64) {
+    e.show(mut out)
+    // The status keeps only its latest message. The one it replaces moves to the history.
+    if e.task.status.message.clone() is .Some(old) { e.task.history.push(old) }
+    // A clock set back must not reorder a task before its own past.
+    e.at = std.num.max(e.at, now)
+    e.task.status = TaskStatus { state, message, timestamp: timestamp(e.at) }
+    let update = TaskStatusUpdateEvent {
+        task_id: e.task.id.clone()
+        context_id: e.task.context_id.clone()
+        status: e.task.status.clone()
+    }
+    let flow: Flow = if state.is_terminal() { .Ends } else if state.is_interrupted() { .Pauses } else { .Goes }
+    e.emit(mut out, StreamResponse { status_update: .Some(update) }, flow)
+    if state.is_terminal() {
+        e.queue = []
+        e.running = 0
+    }
+}
+
+priv fn Entry.start_next(mut e: Entry, mut out: Outbox, now: u64) {
+    if e.running != 0 || e.queue.is_empty() { return }
+    let job = e.queue.remove(0) ?? return
+    e.running = job.turn
+    e.started = job.turn
+    // The agent is at work again. This also moves what it last said into the history, before the
+    // reply to it.
+    if job.turn > 1 { e.set_status(mut out, .Working, .None, now) }
+    e.task.history.push(job.message.clone())
+    out.jobs.push(job)
+}
+
+priv fn trim_history(mut t: Task, n: Option<i32>) {
+    let .Some(keep) = n else { return }
+    let len = t.history.len()
+    let k = std.num.min(keep.to_u64(), len)
+    t.history = t.history.slice(len - k, len)
+}
+
+priv fn Book.slot(b: Book, scope: Scope, task_id: str) -> str fails { Error } {
+    let .Some(e) = b.entries.get_view(task_id) else { fail Error.no_task(task_id) }
+    if !e.shown || e.scope != scope { fail Error.no_task(task_id) }
+    task_id.clone()
+}
+
+priv fn Book.make_room(mut b: Book) fails { Error } {
+    if b.entries.len() < b.limits.max_tasks { return }
+    let oldest = ""
+    let at = std.u64.MAX
+    b.entries.for_each { id, e =>
+        if e.task.status.state.is_terminal() && e.readers == 0 && e.at < at {
+            oldest = id.clone()
+            at = e.at
+        }
+    }
+    if oldest.is_empty() { fail Error.new(.Unavailable, "Too many unfinished tasks") }
+    let _ = b.entries.remove(oldest)
+}
+
+/// Accepts a user message: a new task, or the next turn of the task it names. The ticket follows
+/// what happens. `r` must have passed [[SendMessageRequest.check]].
+pub fn Book.open(
+    mut b: Book, scope: Scope, r: SendMessageRequest, extensions: Vec<str>, stream: bool, now: u64,
+) -> Ticket fails { Error } {
+    let config = r.configuration.clone() ?? SendMessageConfiguration {}
+    let message = r.message.clone()
+    let is_new = message.task_id.is_empty()
+    if is_new {
+        b.make_room()?
+        message.task_id = b.new_id()
+        if message.context_id.is_empty() { message.context_id = b.new_id() }
+        let task = Task {
+            id: message.task_id.clone()
+            context_id: message.context_id.clone()
+            status: TaskStatus { state: .Submitted, timestamp: timestamp(now) }
+        }
+        b.count += 1
+        b.entries.insert(task.id.clone(), Entry { task, scope: scope.clone(), at: now, seq: b.count })
+    } else {
+        let id = b.slot(scope, message.task_id)?
+        let e = b.entries.get_view(id) ?? fail Error.no_task(id)
+        if !message.context_id.is_empty() && message.context_id != e.task.context_id {
+            fail Error.invalid("message.contextId", "The task belongs to another context")
+        }
+        if e.task.status.state.is_terminal() {
+            let message = "The task is finished. Send a message without a taskId to start a new one"
+            fail Error { kind: .UnsupportedOperation, message, task_id: id }
+        }
+        if e.queue.len() >= b.limits.max_queue_per_task {
+            fail Error { kind: .Unavailable, message: "Too many messages are waiting", task_id: id }
+        }
+        message.context_id = e.task.context_id.clone()
+    }
+    let id = message.task_id.clone()
+    if config.task_push_notification_config is .Some(c) {
+        let _ = b.add_webhook(id, c)?
+    }
+    let immediate = config.return_immediately && !stream
+    let ticket = Ticket {
+        task_id: id.clone(), turn: 1, stream, now: immediate, history_length: config.history_length
+    }
+    let job = Job {
+        task_id: id.clone(), context_id: message.context_id.clone(), turn: 1, message
+        scope: scope.clone(), accepted_output_modes: config.accepted_output_modes.clone()
+        metadata: r.metadata.clone(), extensions: extensions.clone()
+    }
+    ticket.turn = b.enter(id, move job, is_new, immediate, now)
+    if stream && !is_new { b.join(mut ticket) }
+    ticket
+}
+
+priv fn Book.enter(mut b: Book, id: str, move job: Job, is_new: bool, immediate: bool, now: u64) -> u64 {
+    let turn: u64 = 1
+    let out = std.mem.take(mut b.out)
+    let _ = b.entries.modify(id) { mut e =>
+        e.readers += 1
+        if !is_new { e.turn += 1 }
+        turn = e.turn
+        job.turn = e.turn
+        e.queue.push(job.clone())
+        e.start_next(mut out, now)
+        if immediate { e.show(mut out) }
+    }
+    b.out = move out
+    turn
+}
+
+/// Runs `f` on the task `job` is about, unless the job is over: the task finished or was canceled,
+/// or the agent already moved on from that turn.
+priv fn Book.report(mut b: Book, job: Job, f: |mut Entry, mut Outbox| -> ()) fails { Error } {
+    let live = false
+    let out = std.mem.take(mut b.out)
+    let _ = b.entries.modify(job.task_id) { mut e =>
+        if e.running == job.turn {
+            live = true
+            f(mut e, mut out)
+        }
+    }
+    b.out = move out
+    if !live { fail Error { kind: .UnsupportedOperation, message: "The task is over", task_id: job.task_id.clone() } }
+}
+
+/// Fills in what the agent may leave out: ids, and that it's the agent speaking.
+priv fn Book.complete(mut b: Book, job: Job, move m: Message) -> Message fails { Error } {
+    if m.message_id.is_empty() { m.message_id = b.new_id() }
+    m.context_id = job.context_id.clone()
+    m.role = .Agent
+    try { m.check()? } catch {
+        Error { message, field, .. } => fail Error { kind: .InvalidAgentResponse, message, field }
+    }
+    m
+}
+
+/// Whether the agent should keep working on `job`. False once the task is canceled.
+pub fn Book.is_live(b: Book, job: Job) -> bool {
+    match b.entries.get_view(job.task_id) {
+        .Some(e) => e.running == job.turn
+        .None => false
+    }
+}
+
+/// The agent reports a new state, with a message if there's something to say. After a terminal
+/// state the job is over, and further reports fail.
+pub fn Book.status(
+    mut b: Book, job: Job, state: TaskState, move message: Option<Message>, now: u64,
+) fails { Error } {
+    if state is .Unspecified { fail Error.new(.InvalidAgentResponse, "The state must be specified") }
+    let said: Option<Message> = .None
+    if message is .Some(m) {
+        let full = b.complete(job, m.clone())?
+        full.task_id = job.task_id.clone()
+        said = .Some(full)
+    }
+    b.report(job) { mut e, mut out => e.set_status(mut out, state, said.clone(), now) }?
+}
+
+/// How much of an artifact a report carries.
+@derive(Copy, Eq, Show)
+pub enum Piece {
+    /// All of it, replacing any earlier one with the same id.
+    Whole
+    /// The start, replacing any earlier one. More follows.
+    First
+    /// Parts to add. More follows.
+    More
+    /// The last parts to add.
+    Last
+}
+
+/// The agent reports output, at once or piece by piece.
+pub fn Book.artifact(mut b: Book, job: Job, a: Artifact, piece: Piece = .Whole) fails { Error } {
+    let append = piece is .More | .Last
+    let last = piece is .Whole | .Last
+    try { a.check()? } catch {
+        Error { message, field, .. } => fail Error { kind: .InvalidAgentResponse, message, field }
+    }
+    b.report(job) { mut e, mut out =>
+        e.show(mut out)
+        let known = e.task.artifacts.find_index { x => x.artifact_id == a.artifact_id }
+        match known {
+            .Some(i) if append => for p in a.parts { e.task.artifacts[i].parts.push(p.clone()) }
+            .Some(i) => { e.task.artifacts[i] = a.clone() }
+            .None => e.task.artifacts.push(a.clone())
+        }
+        let update = TaskArtifactUpdateEvent {
+            task_id: e.task.id.clone(), context_id: e.task.context_id.clone()
+            artifact: a.clone(), append, last_chunk: last
+        }
+        e.emit(mut out, StreamResponse { artifact_update: .Some(update) }, .Goes)
+    }?
+}
+
+/// The agent answers with a message and no task. Only possible as the first and only report on a
+/// new task.
+pub fn Book.reply(mut b: Book, job: Job, move message: Message) fails { Error } {
+    let full = b.complete(job, move message)?
+    if b.entries.get_view(job.task_id) is .Some(e) && e.shown {
+        fail Error.new(.InvalidAgentResponse, "A task that has started can't become a message")
+    }
+    b.report(job) { mut e, mut out =>
+        e.direct = true
+        e.running = 0
+        e.emit(mut out, StreamResponse { message: .Some(full.clone()) }, .Ends)
+    }?
+    b.sweep(job.task_id)
+}
+
+/// The agent's code returned. If it left the task unfinished and nothing is waiting for the user,
+/// nobody would ever finish it, so it fails. Otherwise the next queued message starts.
+pub fn Book.finish(mut b: Book, job: Job, now: u64) {
+    let out = std.mem.take(mut b.out)
+    let _ = b.entries.modify(job.task_id) { mut e =>
+        if e.running == job.turn {
+            e.running = 0
+            if e.queue.is_empty() && !e.task.status.state.is_interrupted() {
+                e.set_status(mut out, .Failed, .None, now)
+            }
+            e.start_next(mut out, now)
+        }
+    }
+    b.out = move out
+}
+
+/// Forgets a message-only exchange once nobody reads it.
+priv fn Book.sweep(mut b: Book, id: str) {
+    let gone = match b.entries.get_view(id) {
+        .Some(e) => e.direct && e.readers == 0
+        .None => false
+    }
+    if gone { let _ = b.entries.remove(id) }
+}
+
+/// Follows a task from now on.
+pub fn Book.subscribe(mut b: Book, scope: Scope, task_id: str) -> Ticket fails { Error } {
+    let id = b.slot(scope, task_id)?
+    let over = false
+    let turn: u64 = 0
+    let _ = b.entries.modify(id) { mut e =>
+        over = e.task.status.state.is_terminal()
+        turn = e.turn
+        if !over { e.readers += 1 }
+    }
+    if over { fail Error { kind: .UnsupportedOperation, message: "The task is finished", task_id: id } }
+    let t = Ticket { task_id: id, turn, stream: true, until_end: true }
+    b.join(mut t)
+    t
+}
+
+/// Points a stream at what happens from now on.
+priv fn Book.join(b: Book, mut t: Ticket) {
+    let .Some(e) = b.entries.get_view(t.task_id) else { return }
+    t.first = e.answer(t)
+    t.next = e.dropped + e.events.len()
+}
+
+priv fn Ticket.is_over(t: Ticket, flow: Flow, turn: u64) -> bool {
+    match flow {
+        .Ends => true
+        .Pauses => !t.until_end && turn >= t.turn
+        .Goes => false
+    }
+}
+
+priv fn Entry.answer(e: Entry, t: Ticket) -> str {
+    let task = e.task.clone()
+    trim_history(mut task, t.history_length)
+    std.json.encode(SendMessageResponse { task: .Some(task) })
+}
+
+priv fn Entry.flow(e: Entry) -> Flow {
+    let s = e.task.status.state
+    if s.is_terminal() { .Ends } else if s.is_interrupted() { .Pauses } else { .Goes }
+}
+
+priv fn Entry.poll(e: Entry, mut t: Ticket) -> Step {
+    let end = e.dropped + e.events.len()
+    if !t.stream {
+        if e.direct {
+            t.done = true
+            return .Send { text: e.events[e.events.len() - 1].text.clone(), last: true }
+        }
+        if !(t.now || e.shown && t.is_over(e.flow(), e.started)) { return .Wait }
+        t.done = true
+        return .Send { text: e.answer(t), last: true }
+    }
+    if !t.first.is_empty() { return .Send { text: std.mem.take(mut t.first), last: false } }
+    if t.next >= end { return .Wait }
+    let i = t.next - e.dropped
+    t.next += 1
+    t.done = t.is_over(e.events[i].flow, e.events[i].turn)
+    let text = e.events[i].text.clone()
+    if e.events[i].is_task && t.history_length is .Some(_) {
+        let r = std.json.decode<StreamResponse>(text) ?? return .End
+        let task = r.task ?? return .End
+        trim_history(mut task, t.history_length)
+        text = std.json.encode(StreamResponse { task: .Some(task) })
+    }
+    .Send { text, last: t.done }
+}
+
+/// The next thing `t` has to say. Call it again after anything changed, until it's over.
+pub fn Book.poll(b: Book, mut t: Ticket) -> Step {
+    if t.done { return .End }
+    match b.entries.get_view(t.task_id) {
+        .Some(e) => e.poll(mut t)
+        .None => .End
+    }
+}
+
+/// Gives the ticket back. The task goes on without it. Every ticket must come back exactly once.
+pub fn Book.close(mut b: Book, move t: Ticket) {
+    let _ = b.entries.modify(t.task_id) { mut e =>
+        e.readers = std.num.max(e.readers, 1) - 1
+        if e.readers == 0 {
+            e.dropped += e.events.len()
+            e.events = []
+        }
+    }
+    b.sweep(t.task_id)
+}
+
+pub fn Book.get(b: Book, scope: Scope, r: GetTaskRequest) -> Task fails { Error } {
+    check_id(r.id, "id")?
+    check_history_length(r.history_length, "historyLength")?
+    let id = b.slot(scope, r.id)?
+    let e = b.entries.get_view(id) ?? fail Error.no_task(id)
+    let task = e.task.clone()
+    trim_history(mut task, r.history_length)
+    task
+}
+
+/// Stops a task. The agent's code finds out at its next report, or from [[Book.is_live]].
+pub fn Book.cancel(mut b: Book, scope: Scope, r: CancelTaskRequest, now: u64) -> Task fails { Error } {
+    check_id(r.id, "id")?
+    check_object(r.metadata, "metadata")?
+    let id = b.slot(scope, r.id)?
+    let over = false
+    let out = std.mem.take(mut b.out)
+    let _ = b.entries.modify(id) { mut e =>
+        over = e.task.status.state.is_terminal()
+        if !over { e.set_status(mut out, .Canceled, .None, now) }
+    }
+    b.out = move out
+    if over { fail Error { kind: .TaskNotCancelable, message: "The task is already finished", task_id: id } }
+    b.get(scope, GetTaskRequest { id })?
+}
+
+/// A place in a listing: just after the task with this time and number.
+@derive(Copy)
+priv struct Mark { at: u64, seq: u64 }
+
+priv fn Mark.to_token(m: Mark) -> str {
+    std.enc.base64_str(std.bytes.of_str("${m.at}.${m.seq}"), .UrlNoPad)
+}
+
+priv fn Mark.from_token(token: str) -> Option<Mark> {
+    let bytes = std.enc.base64_decode_vec(token, .UrlNoPad) ?? return .None
+    let text = std.text.from_utf8(bytes) ?? return .None
+    let parts = text.split(".")
+    if parts.len() != 2 { return .None }
+    let at = std.num.parse_u64(parts[0]) ?? return .None
+    let seq = std.num.parse_u64(parts[1]) ?? return .None
+    .Some(Mark { at, seq })
+}
+
+priv fn page_size(n: i32, field: str) -> u64 fails { Error } {
+    if n < 1 || n > 100 { fail Error.invalid(field, "Must be between 1 and 100") }
+    n.to_u64()
+}
+
+/// The caller's tasks, the most recently changed first.
+pub fn Book.list(b: Book, scope: Scope, r: ListTasksRequest) -> ListTasksResponse fails { Error } {
+    let size = page_size(r.page_size ?? 50, "pageSize")?
+    check_history_length(r.history_length, "historyLength")?
+    let since: i64 = std.i64.MIN
+    if !r.status_timestamp_after.is_empty() {
+        let t = std.time.parse_rfc3339(r.status_timestamp_after)
+            ?? fail Error.invalid("statusTimestampAfter", "Must be an RFC 3339 time")
+        since = t.ns
+    }
+    let after: Option<Mark> = .None
+    if !r.page_token.is_empty() {
+        after = Mark.from_token(r.page_token)
+        if after is .None { fail Error.invalid("pageToken", "Not a token from this server") }
+    }
+    let marks: Vec<Mark> = []
+    let ids: Map<u64, str> = Map.new()
+    let total: u64 = 0
+    b.entries.for_each { id, e =>
+        let fits = e.shown && e.scope == scope
+            && (r.context_id.is_empty() || r.context_id == e.task.context_id)
+            && (r.status is .None | .Some(.Unspecified) || r.status == .Some(e.task.status.state))
+            && e.at.to_i64() * 1_000_000 >= since
+        if fits {
+            total += 1
+            let m = Mark { at: e.at, seq: e.seq }
+            if after is .None || (after is .Some(a) && is_before(a, m)) {
+                marks.push(m)
+                ids.insert(m.seq, id.clone())
+            }
+        }
+    }
+    marks.sort_by() { x, y => if x.seq == y.seq { .Equal } else if is_before(x, y) { .Less } else { .Greater } }
+    let tasks: Vec<Task> = []
+    let next = ""
+    for i in 0..std.num.min(size, marks.len()) {
+        let id = ids.lookup(marks[i].seq) ?? ""
+        let e = b.entries.get_view(id) ?? continue
+        let task = e.task.clone()
+        trim_history(mut task, r.history_length)
+        if r.include_artifacts != .Some(true) { task.artifacts = [] }
+        tasks.push(task)
+        if i + 1 == size && marks.len() > size { next = marks[i].to_token() }
+    }
+    ListTasksResponse { tasks, next_page_token: next, page_size: size.to_i32(), total_size: total.to_i32() }
+}
+
+/// Whether `a` comes before `b` in a listing.
+priv fn is_before(a: Mark, b: Mark) -> bool { a.at > b.at || a.at == b.at && a.seq > b.seq }
+
+priv fn Book.add_webhook(mut b: Book, task_id: str, c: TaskPushNotificationConfig) -> TaskPushNotificationConfig fails { Error } {
+    let new = c.clone()
+    if new.id.is_empty() { new.id = b.new_id() }
+    new.task_id = task_id.clone()
+    let full = false
+    let max = b.limits.max_webhooks_per_task
+    let _ = b.entries.modify(task_id) { mut e =>
+        let known = e.webhooks.find_index { x => x.id == new.id }
+        match known {
+            .Some(i) => { e.webhooks[i] = new.clone() }
+            .None => {
+                full = e.webhooks.len() >= max
+                if !full { e.webhooks.push(new.clone()) }
+            }
+        }
+    }
+    if full { fail Error { kind: .Unavailable, message: "The task has too many webhooks", task_id: task_id.clone() } }
+    new
+}
+
+/// Adds a webhook to a task, or replaces the one with the same id.
+pub fn Book.create_webhook(mut b: Book, scope: Scope, c: TaskPushNotificationConfig) -> TaskPushNotificationConfig fails { Error } {
+    check_id(c.task_id, "taskId")?
+    check_webhook(c, "config")?
+    let id = b.slot(scope, c.task_id)?
+    b.add_webhook(id, c)?
+}
+
+priv fn Book.webhooks(b: Book, scope: Scope, task_id: str) -> Vec<TaskPushNotificationConfig> fails { Error } {
+    check_id(task_id, "taskId")?
+    let id = b.slot(scope, task_id)?
+    let e = b.entries.get_view(id) ?? fail Error.no_task(id)
+    e.webhooks.clone()
+}
+
+pub fn Book.get_webhook(b: Book, scope: Scope, r: GetTaskPushNotificationConfigRequest) -> TaskPushNotificationConfig fails { Error } {
+    check_id(r.id, "id")?
+    for c in b.webhooks(scope, r.task_id)? {
+        if c.id == r.id { return c.clone() }
+    }
+    // The protocol asks for this error both when the task and when the webhook doesn't exist.
+    fail Error { kind: .TaskNotFound, message: "Webhook not found", task_id: r.task_id.clone() }
+}
+
+pub fn Book.list_webhooks(b: Book, scope: Scope, r: ListTaskPushNotificationConfigsRequest) -> ListTaskPushNotificationConfigsResponse fails { Error } {
+    let all = b.webhooks(scope, r.task_id)?
+    let size = if r.page_size == 0 { 50 } else { page_size(r.page_size, "pageSize")? }
+    let from: u64 = 0
+    if !r.page_token.is_empty() {
+        from = std.num.parse_u64(r.page_token) ?? fail Error.invalid("pageToken", "Not a token from this server")
+    }
+    from = std.num.min(from, all.len())
+    let to = std.num.min(from + size, all.len())
+    let next = if to < all.len() { "$to" } else { "" }
+    ListTaskPushNotificationConfigsResponse { configs: all.slice(from, to), next_page_token: next }
+}
+
+/// Removes a webhook. Removing one that isn't there is fine.
+pub fn Book.delete_webhook(mut b: Book, scope: Scope, r: DeleteTaskPushNotificationConfigRequest) fails { Error } {
+    check_id(r.id, "id")?
+    check_id(r.task_id, "taskId")?
+    let id = b.slot(scope, r.task_id)?
+    let _ = b.entries.modify(id) { mut e => e.webhooks.retain { c => c.id != r.id } }
+}

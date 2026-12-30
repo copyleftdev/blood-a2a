@@ -1,0 +1,72 @@
+namespace a2a
+
+test "the spec's own example of the canonical form" {
+    let card = r#"{"name":"Example Agent","description":"","capabilities":{"streaming":false,"pushNotifications":false,"extensions":[]},"skills":[]}"#
+    assert canonical_card(card)? == r#"{"capabilities":{"pushNotifications":false,"streaming":false},"description":"","name":"Example Agent","skills":[]}"#
+}
+
+test "numbers are written as JavaScript writes them" {
+    // Mostly from the examples of RFC 8785, appendix B.
+    let cases: Vec<(str, str)> = [
+        ("0", "0"), ("-0", "0"), ("5e-324", "5e-324"), ("-5e-324", "-5e-324"),
+        ("1.7976931348623157e308", "1.7976931348623157e+308"),
+        ("9007199254740992", "9007199254740992"), ("295147905179352830000", "295147905179352830000"),
+        ("9.999999999999997e22", "9.999999999999997e+22"), ("1e23", "1e+23"),
+        ("999999999999999700000", "999999999999999700000"), ("1e21", "1e+21"),
+        ("9.999999999999997e-7", "9.999999999999997e-7"), ("0.000001", "0.000001"),
+        ("333333333.3333332", "333333333.3333332"), ("-0.0000033333333333333333", "-0.0000033333333333333333"),
+        ("1424953923781206.2", "1424953923781206.2"), ("1.50", "1.5"), ("2e3", "2000"), ("-12.0", "-12"),
+        ("123456", "123456"), ("0.1", "0.1"), ("100", "100"),
+    ]
+    for c in cases { assert canonical_number(c.0)? == c.1 }
+    assert (try canonical_number("1e999")).is_err()
+}
+
+test "members are ordered by UTF-16 code units" {
+    // The order from RFC 8785 §3.2.3.
+    let free = r#"{"\u20ac":1,"\r":2,"\ufb33":3,"1":4,"\ud83d\ude00":5,"\u0080":6,"\u00f6":7}"#
+    let out = canonical_card("{\"x\":$free}")?
+    let at: u64 = 0
+    for n in ["2", "4", "6", "7", "1", "5", "3"] {
+        let next = std.text.find_from(out, ":$n", at)?
+        assert next >= at
+        at = next
+    }
+}
+
+test "strings escape only what they must" {
+    let out = canonical_card(r#"{"x":"\u000f\n\/A\u0022\\\u00e9\u007f\b"}"#)?
+    assert out == "{\"x\":\"\\u000f\\n/A\\\"\\\\é\u{7f}\\b\"}"
+}
+
+priv fn trusted(kid: str, key: str) -> Vec<TrustedKey> fails { std.Malformed } {
+    let bytes = std.enc.base64_decode_vec(key, .UrlNoPad)?
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = bytes[i] }
+    [TrustedKey { kid: kid.clone(), key: k }]
+}
+
+test "a card signed by another implementation" {
+    let card = r#"{"version": "1.2.0", "name": "Fixture Agent", "description": "", "supported_interfaces": [{"url": "https://agent.test/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0", "tenant": ""}], "signatures": [{"protected": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpPU0UiLCJraWQiOiJlZC0xIn0", "signature": "OMPRFthCL4wUTLF_XT8uOoaekelIe8b31JtamYGRxiU36VLTBsuvGCkBFHX9Nnqscw9xnSaFwc_U5Zu-R-qHAg"}], "capabilities": {"streaming": false, "extensions": [{"uri": "urn:hoa:fixture", "required": false, "params": {"z": 0, "a": [1.5, 2e3]}}]}, "defaultInputModes": ["text/plain"], "defaultOutputModes": [], "skills": [{"id": "s1", "name": "Echo", "description": "echo", "tags": [], "examples": []}], "iconUrl": "", "x-vendor": {"b": 1, "a": "café"}}"#
+    let keys = trusted("ed-1", "TqXwOvAxphNQtFRIknRWKyolFmwYvJv26-AuWcrKcXg")?
+    assert verify_card(card, keys)? == .Some("ed-1")
+    assert verify_card(card.replace("Fixture Agent", "Fixture agent"), keys)? is .None
+    assert verify_card(card.replace("\"x-vendor\"", "\"x-other\""), keys)? is .None
+    assert verify_card(card, [])? is .None
+}
+
+test "sign, publish, verify, tamper" {
+    let seed: [u8; 32] = [7; 32]
+    let card = sample_card()
+    card.sign_ed25519(seed, "key-1", "https://agent.example/jwks.json")?
+    let keys: Vec<TrustedKey> = [TrustedKey { kid: "key-1", key: std.crypto.ed25519_public(seed) }]
+    let text = std.json.encode(card)
+    assert verify_card(text, keys)? == .Some("key-1")
+    // Spelling out what was unset, or writing it with proto names, changes nothing.
+    let spelled = text.replace("{\"name\":", "{\"signatures_note\":null,\"icon_url\":null,\"name\":")
+    assert verify_card(spelled.replace("\"signatures_note\":null,", ""), keys)? == .Some("key-1")
+    assert verify_card(text.replace("\"streaming\":true", "\"streaming\":false"), keys)? is .None
+    // A second signature, by a key nobody trusts, doesn't get in the way.
+    card.sign_ed25519([9; 32], "key-2")?
+    assert verify_card(std.json.encode(card), keys)? == .Some("key-1")
+}

@@ -1,0 +1,563 @@
+/// The A2A 1.0 data model, one struct for each message in `a2a.proto` (v1.0.1).
+///
+/// Every struct is read and written as ProtoJSON. Fields have their proto names here and camelCase
+/// names in JSON; reading accepts both. A field the protocol marks as required has no default, so
+/// leaving it out is a compile error here and a decoding failure on the wire.
+///
+/// A `str` field documented as JSON holds one JSON value as text, and is empty when it's not set.
+namespace a2a
+
+/// Where a task is in its life. See [[TaskState.is_terminal]] and [[TaskState.is_interrupted]].
+@derive(std.Json, Copy, Eq, Show)
+pub enum TaskState {
+    @std.Json(rename: "TASK_STATE_UNSPECIFIED") Unspecified
+    @std.Json(rename: "TASK_STATE_SUBMITTED") Submitted
+    @std.Json(rename: "TASK_STATE_WORKING") Working
+    @std.Json(rename: "TASK_STATE_COMPLETED") Completed
+    @std.Json(rename: "TASK_STATE_FAILED") Failed
+    @std.Json(rename: "TASK_STATE_CANCELED") Canceled
+    @std.Json(rename: "TASK_STATE_INPUT_REQUIRED") InputRequired
+    @std.Json(rename: "TASK_STATE_REJECTED") Rejected
+    @std.Json(rename: "TASK_STATE_AUTH_REQUIRED") AuthRequired
+}
+
+/// Who wrote a message.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Role {
+    @std.Json(rename: "ROLE_UNSPECIFIED") Unspecified
+    @std.Json(rename: "ROLE_USER") User
+    @std.Json(rename: "ROLE_AGENT") Agent
+}
+
+/// One unit of an agent's work, with its status, output and conversation.
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    pub id: str
+    @std.Json(rename: "contextId", alias: "context_id", omit_empty)
+    pub context_id: str = ""
+    pub status: TaskStatus
+    @std.Json(omit_empty)
+    pub artifacts: Vec<Artifact> = []
+    @std.Json(omit_empty)
+    pub history: Vec<Message> = []
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+}
+
+/// Where a task stands. `message` can explain it, `timestamp` is when it was recorded (UTC).
+@derive(std.Json, Eq, Show)
+pub struct TaskStatus {
+    pub state: TaskState
+    @std.Json(omit_empty)
+    pub message: Option<Message> = .None
+    @std.Json(omit_empty)
+    pub timestamp: str = ""
+}
+
+/// One turn of the conversation, from the user or the agent.
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    @std.Json(rename: "messageId", alias: "message_id")
+    pub message_id: str
+    @std.Json(rename: "contextId", alias: "context_id", omit_empty)
+    pub context_id: str = ""
+    @std.Json(rename: "taskId", alias: "task_id", omit_empty)
+    pub task_id: str = ""
+    pub role: Role
+    pub parts: Vec<Part>
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+    @std.Json(omit_empty)
+    pub extensions: Vec<str> = []
+    @std.Json(rename: "referenceTaskIds", alias: "reference_task_ids", omit_empty)
+    pub reference_task_ids: Vec<str> = []
+}
+
+/// One output of a task.
+@derive(std.Json, Eq, Show)
+pub struct Artifact {
+    @std.Json(rename: "artifactId", alias: "artifact_id")
+    pub artifact_id: str
+    @std.Json(omit_empty)
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub description: str = ""
+    pub parts: Vec<Part>
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+    @std.Json(omit_empty)
+    pub extensions: Vec<str> = []
+}
+
+/// A task's status changed.
+@derive(std.Json, Eq, Show)
+pub struct TaskStatusUpdateEvent {
+    @std.Json(rename: "taskId", alias: "task_id")
+    pub task_id: str
+    @std.Json(rename: "contextId", alias: "context_id")
+    pub context_id: str
+    pub status: TaskStatus
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+}
+
+/// A task produced output, or more of an earlier artifact when `append` is true.
+@derive(std.Json, Eq, Show)
+pub struct TaskArtifactUpdateEvent {
+    @std.Json(rename: "taskId", alias: "task_id")
+    pub task_id: str
+    @std.Json(rename: "contextId", alias: "context_id")
+    pub context_id: str
+    pub artifact: Artifact
+    pub append: bool = false
+    @std.Json(rename: "lastChunk", alias: "last_chunk")
+    pub last_chunk: bool = false
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+}
+
+/// How to sign in when the agent calls a webhook, as in `Authorization: {scheme} {credentials}`.
+@derive(std.Json, Eq, Show)
+pub struct AuthenticationInfo {
+    pub scheme: str
+    @std.Json(omit_empty)
+    pub credentials: str = ""
+}
+
+/// One address the agent answers on: the URL, the protocol spoken there and its version.
+@derive(std.Json, Eq, Show)
+pub struct AgentInterface {
+    pub url: str
+    @std.Json(rename: "protocolBinding", alias: "protocol_binding")
+    pub protocol_binding: str
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    @std.Json(rename: "protocolVersion", alias: "protocol_version")
+    pub protocol_version: str
+}
+
+/// Who runs the agent.
+@derive(std.Json, Eq, Show)
+pub struct AgentProvider {
+    pub url: str
+    pub organization: str
+}
+
+/// What the agent can do beyond the basics. A capability that isn't `.Some(true)` is not offered.
+@derive(std.Json, Eq, Show)
+pub struct AgentCapabilities {
+    @std.Json(omit_empty)
+    pub streaming: Option<bool> = .None
+    @std.Json(rename: "pushNotifications", alias: "push_notifications", omit_empty)
+    pub push_notifications: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub extensions: Vec<AgentExtension> = []
+    @std.Json(rename: "extendedAgentCard", alias: "extended_agent_card", omit_empty)
+    pub extended_agent_card: Option<bool> = .None
+}
+
+/// A protocol extension the agent knows. With `required`, clients must declare it in each request.
+@derive(std.Json, Eq, Show)
+pub struct AgentExtension {
+    @std.Json(omit_empty)
+    pub uri: str = ""
+    @std.Json(omit_empty)
+    pub description: str = ""
+    pub required: bool = false
+    @std.Json(omit_empty, raw)
+    pub params: str = ""
+}
+
+/// Something the agent is good at.
+@derive(std.Json, Eq, Show)
+pub struct AgentSkill {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub tags: Vec<str>
+    @std.Json(omit_empty)
+    pub examples: Vec<str> = []
+    @std.Json(rename: "inputModes", alias: "input_modes", omit_empty)
+    pub input_modes: Vec<str> = []
+    @std.Json(rename: "outputModes", alias: "output_modes", omit_empty)
+    pub output_modes: Vec<str> = []
+    @std.Json(rename: "securityRequirements", alias: "security_requirements", omit_empty)
+    pub security_requirements: Vec<SecurityRequirement> = []
+}
+
+/// A JSON Web Signature over the card (RFC 7515). See [[AgentCard.sign_ed25519]].
+@derive(std.Json, Eq, Show)
+pub struct AgentCardSignature {
+    pub protected: str
+    pub signature: str
+    @std.Json(omit_empty, raw)
+    pub header: str = ""
+}
+
+/// An agent's description of itself, served at [[CARD_PATH]].
+@derive(std.Json, Eq, Show)
+pub struct AgentCard {
+    pub name: str
+    pub description: str
+    @std.Json(rename: "supportedInterfaces", alias: "supported_interfaces")
+    pub supported_interfaces: Vec<AgentInterface>
+    @std.Json(omit_empty)
+    pub provider: Option<AgentProvider> = .None
+    pub version: str
+    @std.Json(rename: "documentationUrl", alias: "documentation_url", omit_empty)
+    pub documentation_url: Option<str> = .None
+    pub capabilities: AgentCapabilities
+    @std.Json(rename: "securitySchemes", alias: "security_schemes", omit_empty)
+    pub security_schemes: Map<str, SecurityScheme> = Map.new()
+    @std.Json(rename: "securityRequirements", alias: "security_requirements", omit_empty)
+    pub security_requirements: Vec<SecurityRequirement> = []
+    @std.Json(rename: "defaultInputModes", alias: "default_input_modes")
+    pub default_input_modes: Vec<str>
+    @std.Json(rename: "defaultOutputModes", alias: "default_output_modes")
+    pub default_output_modes: Vec<str>
+    pub skills: Vec<AgentSkill>
+    @std.Json(omit_empty)
+    pub signatures: Vec<AgentCardSignature> = []
+    @std.Json(rename: "iconUrl", alias: "icon_url", omit_empty)
+    pub icon_url: Option<str> = .None
+}
+
+/// A webhook that wants a task's updates.
+@derive(std.Json, Eq, Show)
+pub struct TaskPushNotificationConfig {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    @std.Json(omit_empty)
+    pub id: str = ""
+    @std.Json(rename: "taskId", alias: "task_id", omit_empty)
+    pub task_id: str = ""
+    pub url: str
+    @std.Json(omit_empty)
+    pub token: str = ""
+    @std.Json(omit_empty)
+    pub authentication: Option<AuthenticationInfo> = .None
+}
+
+/// A list of strings inside a map, which Protocol Buffers can't express directly.
+@derive(std.Json, Eq, Show)
+pub struct StringList {
+    @std.Json(omit_empty)
+    pub list: Vec<str> = []
+}
+
+/// Schemes that must all be satisfied, by name, each with the scopes it needs.
+@derive(std.Json, Eq, Show)
+pub struct SecurityRequirement {
+    @std.Json(omit_empty)
+    pub schemes: Map<str, StringList> = Map.new()
+}
+
+/// One way to sign in. Exactly one member is set.
+@derive(std.Json, Eq, Show)
+pub struct SecurityScheme {
+    @std.Json(rename: "apiKeySecurityScheme", alias: "api_key_security_scheme", omit_empty)
+    pub api_key_security_scheme: Option<APIKeySecurityScheme> = .None
+    @std.Json(rename: "httpAuthSecurityScheme", alias: "http_auth_security_scheme", omit_empty)
+    pub http_auth_security_scheme: Option<HTTPAuthSecurityScheme> = .None
+    @std.Json(rename: "oauth2SecurityScheme", alias: "oauth2_security_scheme", omit_empty)
+    pub oauth2_security_scheme: Option<OAuth2SecurityScheme> = .None
+    @std.Json(rename: "openIdConnectSecurityScheme", alias: "open_id_connect_security_scheme", omit_empty)
+    pub open_id_connect_security_scheme: Option<OpenIdConnectSecurityScheme> = .None
+    @std.Json(rename: "mtlsSecurityScheme", alias: "mtls_security_scheme", omit_empty)
+    pub mtls_security_scheme: Option<MutualTlsSecurityScheme> = .None
+}
+
+/// A key in a header, query parameter or cookie (`location`).
+@derive(std.Json, Eq, Show)
+pub struct APIKeySecurityScheme {
+    @std.Json(omit_empty)
+    pub description: str = ""
+    pub location: str
+    pub name: str
+}
+
+/// HTTP authentication, such as `Bearer`.
+@derive(std.Json, Eq, Show)
+pub struct HTTPAuthSecurityScheme {
+    @std.Json(omit_empty)
+    pub description: str = ""
+    pub scheme: str
+    @std.Json(rename: "bearerFormat", alias: "bearer_format", omit_empty)
+    pub bearer_format: str = ""
+}
+
+/// OAuth 2.0.
+@derive(std.Json, Eq, Show)
+pub struct OAuth2SecurityScheme {
+    @std.Json(omit_empty)
+    pub description: str = ""
+    pub flows: OAuthFlows
+    @std.Json(rename: "oauth2MetadataUrl", alias: "oauth2_metadata_url", omit_empty)
+    pub oauth2_metadata_url: str = ""
+}
+
+/// OpenID Connect.
+@derive(std.Json, Eq, Show)
+pub struct OpenIdConnectSecurityScheme {
+    @std.Json(omit_empty)
+    pub description: str = ""
+    @std.Json(rename: "openIdConnectUrl", alias: "open_id_connect_url")
+    pub open_id_connect_url: str
+}
+
+/// Mutual TLS.
+@derive(std.Json, Eq, Show)
+pub struct MutualTlsSecurityScheme {
+    @std.Json(omit_empty)
+    pub description: str = ""
+}
+
+/// The OAuth flow in use. Exactly one member is set. `implicit` and `password` are deprecated.
+@derive(std.Json, Eq, Show)
+pub struct OAuthFlows {
+    @std.Json(rename: "authorizationCode", alias: "authorization_code", omit_empty)
+    pub authorization_code: Option<AuthorizationCodeOAuthFlow> = .None
+    @std.Json(rename: "clientCredentials", alias: "client_credentials", omit_empty)
+    pub client_credentials: Option<ClientCredentialsOAuthFlow> = .None
+    @std.Json(omit_empty)
+    pub implicit: Option<ImplicitOAuthFlow> = .None
+    @std.Json(omit_empty)
+    pub password: Option<PasswordOAuthFlow> = .None
+    @std.Json(rename: "deviceCode", alias: "device_code", omit_empty)
+    pub device_code: Option<DeviceCodeOAuthFlow> = .None
+}
+
+/// Authorization code flow.
+@derive(std.Json, Eq, Show)
+pub struct AuthorizationCodeOAuthFlow {
+    @std.Json(rename: "authorizationUrl", alias: "authorization_url")
+    pub authorization_url: str
+    @std.Json(rename: "tokenUrl", alias: "token_url")
+    pub token_url: str
+    @std.Json(rename: "refreshUrl", alias: "refresh_url", omit_empty)
+    pub refresh_url: str = ""
+    pub scopes: Map<str, str>
+    @std.Json(rename: "pkceRequired", alias: "pkce_required")
+    pub pkce_required: bool = false
+}
+
+/// Client credentials flow.
+@derive(std.Json, Eq, Show)
+pub struct ClientCredentialsOAuthFlow {
+    @std.Json(rename: "tokenUrl", alias: "token_url")
+    pub token_url: str
+    @std.Json(rename: "refreshUrl", alias: "refresh_url", omit_empty)
+    pub refresh_url: str = ""
+    pub scopes: Map<str, str>
+}
+
+/// Implicit flow (deprecated).
+@derive(std.Json, Eq, Show)
+pub struct ImplicitOAuthFlow {
+    @std.Json(rename: "authorizationUrl", alias: "authorization_url", omit_empty)
+    pub authorization_url: str = ""
+    @std.Json(rename: "refreshUrl", alias: "refresh_url", omit_empty)
+    pub refresh_url: str = ""
+    @std.Json(omit_empty)
+    pub scopes: Map<str, str> = Map.new()
+}
+
+/// Password flow (deprecated).
+@derive(std.Json, Eq, Show)
+pub struct PasswordOAuthFlow {
+    @std.Json(rename: "tokenUrl", alias: "token_url", omit_empty)
+    pub token_url: str = ""
+    @std.Json(rename: "refreshUrl", alias: "refresh_url", omit_empty)
+    pub refresh_url: str = ""
+    @std.Json(omit_empty)
+    pub scopes: Map<str, str> = Map.new()
+}
+
+/// Device code flow.
+@derive(std.Json, Eq, Show)
+pub struct DeviceCodeOAuthFlow {
+    @std.Json(rename: "deviceAuthorizationUrl", alias: "device_authorization_url")
+    pub device_authorization_url: str
+    @std.Json(rename: "tokenUrl", alias: "token_url")
+    pub token_url: str
+    @std.Json(rename: "refreshUrl", alias: "refresh_url", omit_empty)
+    pub refresh_url: str = ""
+    pub scopes: Map<str, str>
+}
+
+/// How a send should behave. By default it waits until the task finishes or needs input.
+@derive(std.Json, Eq, Show)
+pub struct SendMessageConfiguration {
+    @std.Json(rename: "acceptedOutputModes", alias: "accepted_output_modes", omit_empty)
+    pub accepted_output_modes: Vec<str> = []
+    @std.Json(rename: "taskPushNotificationConfig", alias: "task_push_notification_config", omit_empty)
+    pub task_push_notification_config: Option<TaskPushNotificationConfig> = .None
+    @std.Json(rename: "historyLength", alias: "history_length", omit_empty)
+    pub history_length: Option<i32> = .None
+    @std.Json(rename: "returnImmediately", alias: "return_immediately")
+    pub return_immediately: bool = false
+}
+
+/// Input of `SendMessage` and `SendStreamingMessage`.
+@derive(std.Json, Eq, Show)
+pub struct SendMessageRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    pub message: Message
+    @std.Json(omit_empty)
+    pub configuration: Option<SendMessageConfiguration> = .None
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+}
+
+/// Input of `GetTask`.
+@derive(std.Json, Eq, Show)
+pub struct GetTaskRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    pub id: str
+    @std.Json(rename: "historyLength", alias: "history_length", omit_empty)
+    pub history_length: Option<i32> = .None
+}
+
+/// Input of `ListTasks`. Without `pageSize`, a page has at most 50 tasks.
+@derive(std.Json, Eq, Show)
+pub struct ListTasksRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    @std.Json(rename: "contextId", alias: "context_id", omit_empty)
+    pub context_id: str = ""
+    @std.Json(omit_empty)
+    pub status: Option<TaskState> = .None
+    @std.Json(rename: "pageSize", alias: "page_size", omit_empty)
+    pub page_size: Option<i32> = .None
+    @std.Json(rename: "pageToken", alias: "page_token", omit_empty)
+    pub page_token: str = ""
+    @std.Json(rename: "historyLength", alias: "history_length", omit_empty)
+    pub history_length: Option<i32> = .None
+    @std.Json(rename: "statusTimestampAfter", alias: "status_timestamp_after", omit_empty)
+    pub status_timestamp_after: str = ""
+    @std.Json(rename: "includeArtifacts", alias: "include_artifacts", omit_empty)
+    pub include_artifacts: Option<bool> = .None
+}
+
+/// A page of tasks, the most recently updated first. `nextPageToken` is empty on the last page.
+@derive(std.Json, Eq, Show)
+pub struct ListTasksResponse {
+    pub tasks: Vec<Task>
+    @std.Json(rename: "nextPageToken", alias: "next_page_token")
+    pub next_page_token: str
+    @std.Json(rename: "pageSize", alias: "page_size")
+    pub page_size: i32
+    @std.Json(rename: "totalSize", alias: "total_size")
+    pub total_size: i32
+}
+
+/// Input of `CancelTask`.
+@derive(std.Json, Eq, Show)
+pub struct CancelTaskRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    pub id: str
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+}
+
+/// Input of `SubscribeToTask`.
+@derive(std.Json, Eq, Show)
+pub struct SubscribeToTaskRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    pub id: str
+}
+
+/// Input of `GetTaskPushNotificationConfig`.
+@derive(std.Json, Eq, Show)
+pub struct GetTaskPushNotificationConfigRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    @std.Json(rename: "taskId", alias: "task_id")
+    pub task_id: str
+    pub id: str
+}
+
+/// Input of `DeleteTaskPushNotificationConfig`.
+@derive(std.Json, Eq, Show)
+pub struct DeleteTaskPushNotificationConfigRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    @std.Json(rename: "taskId", alias: "task_id")
+    pub task_id: str
+    pub id: str
+}
+
+/// Input of `ListTaskPushNotificationConfigs`.
+@derive(std.Json, Eq, Show)
+pub struct ListTaskPushNotificationConfigsRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+    @std.Json(rename: "taskId", alias: "task_id")
+    pub task_id: str
+    @std.Json(rename: "pageSize", alias: "page_size")
+    pub page_size: i32 = 0
+    @std.Json(rename: "pageToken", alias: "page_token", omit_empty)
+    pub page_token: str = ""
+}
+
+/// A page of webhooks.
+@derive(std.Json, Eq, Show)
+pub struct ListTaskPushNotificationConfigsResponse {
+    @std.Json(omit_empty)
+    pub configs: Vec<TaskPushNotificationConfig> = []
+    @std.Json(rename: "nextPageToken", alias: "next_page_token", omit_empty)
+    pub next_page_token: str = ""
+}
+
+/// Input of `GetExtendedAgentCard`.
+@derive(std.Json, Eq, Show)
+pub struct GetExtendedAgentCardRequest {
+    @std.Json(omit_empty)
+    pub tenant: str = ""
+}
+
+/// The answer to a send: the task doing the work, or a direct message. Exactly one is set.
+@derive(std.Json, Eq, Show)
+pub struct SendMessageResponse {
+    @std.Json(omit_empty)
+    pub task: Option<Task> = .None
+    @std.Json(omit_empty)
+    pub message: Option<Message> = .None
+}
+
+/// One event of a stream, and the body of a webhook call. Exactly one member is set.
+@derive(std.Json, Eq, Show)
+pub struct StreamResponse {
+    @std.Json(omit_empty)
+    pub task: Option<Task> = .None
+    @std.Json(omit_empty)
+    pub message: Option<Message> = .None
+    @std.Json(rename: "statusUpdate", alias: "status_update", omit_empty)
+    pub status_update: Option<TaskStatusUpdateEvent> = .None
+    @std.Json(rename: "artifactUpdate", alias: "artifact_update", omit_empty)
+    pub artifact_update: Option<TaskArtifactUpdateEvent> = .None
+}
+
+/// A piece of content: exactly one of `text`, `raw` (base64), `url` or `data` (any JSON) is set.
+/// Build one with [[Part.text]], [[Part.bytes]], [[Part.link]] or [[Part.json]].
+@derive(std.Json, Eq, Show)
+pub struct Part {
+    @std.Json(omit_empty)
+    pub text: Option<str> = .None
+    @std.Json(omit_empty)
+    pub raw: Option<str> = .None
+    @std.Json(omit_empty)
+    pub url: Option<str> = .None
+    @std.Json(omit_empty, raw)
+    pub data: str = ""
+    @std.Json(omit_empty, raw)
+    pub metadata: str = ""
+    @std.Json(omit_empty)
+    pub filename: str = ""
+    @std.Json(rename: "mediaType", alias: "media_type", omit_empty)
+    pub media_type: str = ""
+}

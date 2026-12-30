@@ -1,0 +1,234 @@
+/// What can go wrong, and how each binding says it (spec §3.3.2, §5.4, §9.5, §11.6).
+namespace a2a
+
+/// The kinds of failure. The first nine are A2A's own; the rest are common to any API.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    TaskNotFound
+    TaskNotCancelable
+    PushNotificationNotSupported
+    UnsupportedOperation
+    ContentTypeNotSupported
+    InvalidAgentResponse
+    ExtendedAgentCardNotConfigured
+    ExtensionSupportRequired
+    VersionNotSupported
+    /// The body isn't JSON.
+    Parse
+    /// The JSON isn't a request.
+    InvalidRequest
+    /// There is no such operation.
+    MethodNotFound
+    /// The request is missing something or has a wrong value. [[Error]]`.field` says where.
+    InvalidParams
+    Internal
+    /// The server is full. Trying again later may work.
+    Unavailable
+    /// The caller must sign in.
+    Unauthenticated
+    /// The caller is known, but may not do this.
+    PermissionDenied
+}
+
+/// A failed operation, the same whichever binding carried it.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    /// For people to read.
+    pub message: str
+    /// The field at fault, such as `message.parts`. Empty when it's not about one field.
+    pub field: str = ""
+    /// The task it's about, if any.
+    pub task_id: str = ""
+}
+
+pub fn Error.new(kind: Error.Kind, message: str) -> Error { Error { kind, message: message.clone() } }
+
+/// An [[Error.Kind.InvalidParams]] about `field`.
+pub fn Error.invalid(field: str, message: str) -> Error {
+    Error { kind: .InvalidParams, message: message.clone(), field: field.clone() }
+}
+
+/// A [[Error.Kind.TaskNotFound]], also for a task the caller may not see: the two must look alike.
+pub fn Error.no_task(task_id: str) -> Error {
+    Error { kind: .TaskNotFound, message: "Task not found", task_id: task_id.clone() }
+}
+
+/// The JSON-RPC error code. The protocol leaves signing in to implementers: 401 and 403 are used
+/// here, outside the ranges that JSON-RPC and A2A reserve.
+pub fn Error.Kind.code(k: Error.Kind) -> i32 {
+    match k {
+        .TaskNotFound => -32001
+        .TaskNotCancelable => -32002
+        .PushNotificationNotSupported => -32003
+        .UnsupportedOperation => -32004
+        .ContentTypeNotSupported => -32005
+        .InvalidAgentResponse => -32006
+        .ExtendedAgentCardNotConfigured => -32007
+        .ExtensionSupportRequired => -32008
+        .VersionNotSupported => -32009
+        .Parse => -32700
+        .InvalidRequest => -32600
+        .MethodNotFound => -32601
+        .InvalidParams => -32602
+        .Internal | .Unavailable => -32603
+        .Unauthenticated => 401
+        .PermissionDenied => 403
+    }
+}
+
+/// The HTTP status of the HTTP+JSON binding.
+pub fn Error.Kind.http_status(k: Error.Kind) -> u16 {
+    match k {
+        .TaskNotFound | .MethodNotFound => 404
+        .InvalidAgentResponse | .Internal => 500
+        .Unavailable => 503
+        .Unauthenticated => 401
+        .PermissionDenied => 403
+        _ => 400
+    }
+}
+
+/// The name of the matching `google.rpc.Code`.
+pub fn Error.Kind.status(k: Error.Kind) -> str {
+    match k {
+        .TaskNotFound | .MethodNotFound => "NOT_FOUND"
+        .ContentTypeNotSupported | .InvalidParams | .InvalidRequest | .Parse => "INVALID_ARGUMENT"
+        .InvalidAgentResponse | .Internal => "INTERNAL"
+        .Unavailable => "UNAVAILABLE"
+        .Unauthenticated => "UNAUTHENTICATED"
+        .PermissionDenied => "PERMISSION_DENIED"
+        _ => "FAILED_PRECONDITION"
+    }
+}
+
+/// The `reason` that identifies an A2A error in both bindings, or `""` for the common ones.
+pub fn Error.Kind.reason(k: Error.Kind) -> str {
+    match k {
+        .TaskNotFound => "TASK_NOT_FOUND"
+        .TaskNotCancelable => "TASK_NOT_CANCELABLE"
+        .PushNotificationNotSupported => "PUSH_NOTIFICATION_NOT_SUPPORTED"
+        .UnsupportedOperation => "UNSUPPORTED_OPERATION"
+        .ContentTypeNotSupported => "CONTENT_TYPE_NOT_SUPPORTED"
+        .InvalidAgentResponse => "INVALID_AGENT_RESPONSE"
+        .ExtendedAgentCardNotConfigured => "EXTENDED_AGENT_CARD_NOT_CONFIGURED"
+        .ExtensionSupportRequired => "EXTENSION_SUPPORT_REQUIRED"
+        .VersionNotSupported => "VERSION_NOT_SUPPORTED"
+        _ => ""
+    }
+}
+
+priv const KINDS: [Error.Kind; 17] = [
+    .TaskNotFound, .TaskNotCancelable, .PushNotificationNotSupported, .UnsupportedOperation,
+    .ContentTypeNotSupported, .InvalidAgentResponse, .ExtendedAgentCardNotConfigured,
+    .ExtensionSupportRequired, .VersionNotSupported, .Parse, .InvalidRequest, .MethodNotFound,
+    .InvalidParams, .Internal, .Unavailable, .Unauthenticated, .PermissionDenied,
+]
+
+priv const ERROR_INFO: str = "type.googleapis.com/google.rpc.ErrorInfo"
+priv const BAD_REQUEST: str = "type.googleapis.com/google.rpc.BadRequest"
+priv const ERROR_DOMAIN: str = "a2a-protocol.org"
+
+@derive(std.Json)
+priv struct Violation { field: str = "", description: str = "" }
+
+/// `ErrorInfo` or `BadRequest`, told apart by `kind`.
+@derive(std.Json)
+priv struct Detail {
+    @std.Json(rename: "@type") kind: str
+    @std.Json(omit_empty) reason: str = ""
+    @std.Json(omit_empty) domain: str = ""
+    @std.Json(omit_empty) metadata: Map<str, str> = Map.new()
+    @std.Json(rename: "fieldViolations", omit_empty) violations: Vec<Violation> = []
+}
+
+@derive(std.Json)
+priv struct RpcError {
+    code: i32
+    message: str
+    @std.Json(omit_empty, raw) data: str = ""
+}
+
+@derive(std.Json)
+priv struct RestError {
+    code: i32
+    @std.Json(omit_empty) status: str = ""
+    message: str = ""
+    @std.Json(omit_empty, raw) details: str = ""
+}
+
+@derive(std.Json)
+priv struct RestFailure { error: RestError }
+
+priv fn error_details(e: Error) -> str {
+    let details: Vec<Detail> = []
+    if !e.kind.reason().is_empty() {
+        let metadata: Map<str, str> = Map.new()
+        if !e.task_id.is_empty() { metadata.insert("taskId", e.task_id.clone()) }
+        details.push(Detail { kind: ERROR_INFO, reason: e.kind.reason(), domain: ERROR_DOMAIN, metadata })
+    }
+    if !e.field.is_empty() {
+        let v = Violation { field: e.field.clone(), description: e.message.clone() }
+        details.push(Detail { kind: BAD_REQUEST, violations: [v] })
+    }
+    if details.is_empty() { "" } else { std.json.encode(details) }
+}
+
+/// The JSON-RPC `error` object.
+pub fn Error.to_rpc(e: Error) -> str {
+    std.json.encode(RpcError { code: e.kind.code(), message: e.message.clone(), data: error_details(e) })
+}
+
+/// The body of an HTTP+JSON error response, to send with [[Error.Kind.http_status]].
+pub fn Error.to_rest(e: Error) -> str {
+    let error = RestError {
+        code: e.kind.http_status().to_i32()
+        status: e.kind.status()
+        message: e.message.clone()
+        details: error_details(e)
+    }
+    std.json.encode(RestFailure { error })
+}
+
+/// Fills in what the details say. They are optional, so anything unreadable is passed over.
+priv fn read_details(mut e: Error, text: str) {
+    let details: Vec<Detail> = std.json.decode<Vec<Detail>>(text) ?? return
+    for d in details {
+        if d.kind == ERROR_INFO && d.domain == ERROR_DOMAIN {
+            for k in KINDS {
+                if !k.reason().is_empty() && k.reason() == d.reason { e.kind = k }
+            }
+            e.task_id = d.metadata.lookup("taskId") ?? ""
+        }
+        if d.violations.len() > 0 { e.field = d.violations[0].field.clone() }
+    }
+}
+
+/// Reads a JSON-RPC `error` object. An unknown code becomes [[Error.Kind.Internal]].
+pub fn Error.from_rpc(text: str) -> Error {
+    let r = std.json.decode<RpcError>(text) ?? return Error.new(.InvalidAgentResponse, "The error can't be read")
+    let e = Error.new(.Internal, r.message)
+    for k in KINDS {
+        if k != .Unavailable && k.code() == r.code { e.kind = k }
+    }
+    if !r.data.is_empty() { read_details(mut e, r.data) }
+    e
+}
+
+/// Reads an HTTP+JSON error response. Without a readable body, the status decides.
+pub fn Error.from_rest(status: u16, body: str) -> Error {
+    let kind: Error.Kind = match status {
+        400 => .InvalidParams
+        401 => .Unauthenticated
+        403 => .PermissionDenied
+        404 | 405 => .MethodNotFound
+        503 => .Unavailable
+        _ => .Internal
+    }
+    let e = Error.new(kind, "HTTP status $status")
+    if (try std.json.decode<RestFailure>(body)) is .Ok(r) {
+        e.message = r.error.message.clone()
+        if !r.error.details.is_empty() { read_details(mut e, r.error.details) }
+    }
+    e
+}

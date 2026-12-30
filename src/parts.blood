@@ -1,0 +1,97 @@
+/// Building and reading messages, parts and artifacts.
+namespace a2a
+
+/// The protocol version this package speaks, as sent in `A2A-Version`.
+pub const VERSION: str = "1.0"
+/// Where a server publishes its card.
+pub const CARD_PATH: str = "/.well-known/agent-card.json"
+/// The media type of the HTTP+JSON binding.
+pub const MEDIA_TYPE: str = "application/a2a+json"
+
+/// The task is finished: nothing about it changes any more.
+pub fn TaskState.is_terminal(s: TaskState) -> bool { s is .Completed | .Failed | .Canceled | .Rejected }
+
+/// The task waits for the user, to answer or to sign in.
+pub fn TaskState.is_interrupted(s: TaskState) -> bool { s is .InputRequired | .AuthRequired }
+
+/// The name on the wire, such as `TASK_STATE_WORKING`.
+pub fn TaskState.name(s: TaskState) -> str { std.json.encode(s).replace("\"", "") }
+
+pub fn Part.text(text: str) -> Part { Part { text: .Some(text.clone()) } }
+
+/// A file's content. `filename` may be empty.
+pub fn Part.bytes(bytes: [u8], media_type: str, filename: str = "") -> Part {
+    Part {
+        raw: .Some(std.enc.base64_str(bytes, .Standard))
+        media_type: media_type.clone()
+        filename: filename.clone()
+    }
+}
+
+/// A file somewhere else.
+pub fn Part.link(url: str, media_type: str = "", filename: str = "") -> Part {
+    Part { url: .Some(url.clone()), media_type: media_type.clone(), filename: filename.clone() }
+}
+
+/// Structured data: any value that can be written as JSON.
+pub fn Part.json<T: std.Json>(value: T) -> Part { Part { data: std.json.encode(value) } }
+
+/// The content of a [[Part.bytes]], or `.None` for other parts and for bad base64.
+pub fn Part.to_bytes(p: Part) -> Option<Vec<u8>> {
+    let raw = p.raw.clone() ?? return .None
+    // ProtoJSON allows both base64 alphabets, with or without padding.
+    let url = raw.contains("-") || raw.contains("_")
+    let mode: std.enc.Base64Mode = .Lenient
+    (try std.enc.base64_decode_vec_with(raw, if url { .Url } else { .Standard }, mode)).ok()
+}
+
+/// Reads a [[Part.json]].
+pub fn Part.to_json<T: std.Json>(p: Part) -> T fails { Error } { decode<T>(p.data)? }
+
+/// How many of the four kinds of content are set. Only 1 is valid.
+priv fn content_count(p: Part) -> u64 {
+    let n: u64 = 0
+    if p.text is .Some(_) { n += 1 }
+    if p.raw is .Some(_) { n += 1 }
+    if p.url is .Some(_) { n += 1 }
+    if !p.data.is_empty() { n += 1 }
+    n
+}
+
+/// A message from the user. `message_id` must be new: a UUID is a good choice.
+pub fn Message.user(message_id: str, text: str) -> Message {
+    Message { message_id: message_id.clone(), role: .User, parts: [Part.text(text)] }
+}
+
+/// A message from the agent. The server fills in the ids.
+pub fn Message.agent(text: str) -> Message {
+    Message { message_id: "", role: .Agent, parts: [Part.text(text)] }
+}
+
+priv fn join_text(parts: Vec<Part>) -> str {
+    let out = ""
+    for p in parts { out.push(p.text.clone() ?? "") }
+    out
+}
+
+/// The text of all its parts, joined.
+pub fn Message.text(m: Message) -> str { join_text(m.parts) }
+
+/// The text of all its parts, joined.
+pub fn Artifact.text(a: Artifact) -> str { join_text(a.parts) }
+
+pub fn Artifact.new(artifact_id: str, move parts: Vec<Part>, name: str = "") -> Artifact {
+    Artifact { artifact_id: artifact_id.clone(), parts, name: name.clone() }
+}
+
+/// RFC 3339 in UTC with milliseconds, such as `2025-10-28T10:30:00.000Z` (spec §5.6.1).
+pub fn timestamp(ms: u64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000).to_i64() * 1_000_000_000 })
+    let out = whole.replace("Z", ".")
+    let part = ms % 1000
+    if part < 100 { out.push("0") }
+    if part < 10 { out.push("0") }
+    out.push_u64(part)
+    out.push("Z")
+    out
+}

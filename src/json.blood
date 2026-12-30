@@ -1,0 +1,69 @@
+/// Reading ProtoJSON as it arrives.
+namespace a2a
+
+/// Members that hold free JSON, which belongs to whoever sent it.
+priv fn is_free(f: std.json.Field) -> bool {
+    f.key_eq("metadata") || f.key_eq("data") || f.key_eq("params") || f.key_eq("header")
+}
+
+priv fn write_tidy(at: std.json.Cursor, free: bool, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let c = at
+    let first = true
+    match c.kind()? {
+        .Object => {
+            out.push_byte('{')
+            while c.next_field()? is .Some(f) {
+                // `null` means "not set" for every field, except for `data`, where it's a value.
+                if !free && !f.key_eq("data") && f.value.kind()? is .Null { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('"')
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                write_tidy(f.value, free || is_free(f), mut out)?
+            }
+            out.push_byte('}')
+        }
+        .Array => {
+            out.push_byte('[')
+            while c.next_elem()? is .Some(e) {
+                if !first { out.push_byte(',') }
+                first = false
+                write_tidy(e, free, mut out)?
+            }
+            out.push_byte(']')
+        }
+        _ => out.push_bytes(c.raw()?)
+    }
+}
+
+/// `text` without spaces between tokens and without unset (`null`) fields. Free JSON keeps its
+/// nulls. It fails unless `text` is exactly one JSON value, at most 128 levels deep.
+pub fn tidy(text: str) -> str fails { std.json.Bad } {
+    let _ = std.json.Value.parse(text)?
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    write_tidy(std.json.Cursor.new(text), false, mut out)?
+    out.to_str() ?? ""
+}
+
+/// Reads one protocol object, such as `decode<AgentCard>(text)`.
+pub fn decode<T: std.Json>(text: str) -> T fails { Error } {
+    try {
+        let clean = tidy(text)?
+        std.json.decode<T>(clean)?
+    } catch {
+        std.json.Bad { field, expected, found, .. } => {
+            let where = field ?? ""
+            let message = if found is .Missing { "$where is required" } else { "Expected $expected" }
+            fail Error.invalid(where, message)
+        }
+    }
+}
+
+/// Whether `text` is one JSON object.
+priv fn is_object(text: str) -> bool {
+    match try std.json.Value.parse(text) {
+        .Ok(v) => v.is_object()
+        .Err(_) => false
+    }
+}

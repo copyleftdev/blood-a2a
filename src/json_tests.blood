@@ -1,0 +1,50 @@
+namespace a2a
+
+test "both spellings, unknown members and nulls" {
+    let a = decode<Message>("{\"messageId\":\"m\",\"contextId\":\"c\",\"role\":\"ROLE_USER\",\"parts\":[{\"text\":\"\"}]}")?
+    let b = decode<Message>(" { \"message_id\" : \"m\", \"context_id\":\"c\", \"taskId\":null, \"future\":[{}], \"role\":\"ROLE_USER\", \"parts\": [ {\"text\":\"\", \"url\":null} ] } ")?
+    assert a == b && a.parts[0].text == .Some("")
+}
+
+test "free JSON is kept as sent, null data included" {
+    let p = decode<Part>("{\"data\": {\"b\": null, \"a\": 1.50}, \"metadata\": {\"x\": null}}")?
+    assert p.data == "{\"b\":null,\"a\":1.50}" && p.metadata == "{\"x\":null}"
+    let n = decode<Part>("{\"data\":null}")?
+    assert n.data == "null" && std.json.encode(n) == "{\"data\":null}"
+    n.check()?
+    assert (try decode<Part>("{}")?.check()).is_err()
+}
+
+test "what is unset isn't written, and required fields always are" {
+    let t = Task { id: "t", status: TaskStatus { state: .Submitted } }
+    assert std.json.encode(t) == "{\"id\":\"t\",\"status\":{\"state\":\"TASK_STATE_SUBMITTED\"}}"
+    let page = ListTasksResponse { tasks: [], next_page_token: "", page_size: 50, total_size: 0 }
+    assert std.json.encode(page) == "{\"tasks\":[],\"nextPageToken\":\"\",\"pageSize\":50,\"totalSize\":0}"
+    let c = AgentCapabilities { streaming: .Some(false) }
+    assert std.json.encode(c) == "{\"streaming\":false}"
+}
+
+test "a missing field is named" {
+    assert (try decode<Task>("{\"id\":\"t\"}")).err() is .Some(e) && e.field == "status" && e.kind is .InvalidParams
+    for bad in ["", "{", "{}{}", "nul", "[1]", "{\"id\":1}"] { assert (try decode<Task>(bad)).is_err() }
+}
+
+test "nesting too deep is refused, not followed" {
+    let deep = ""
+    for _ in 0..5000 { deep.push("[") }
+    for _ in 0..5000 { deep.push("]") }
+    assert (try decode<Part>("{\"data\":$deep}")).is_err()
+}
+
+test "base64 in either alphabet, padded or not" {
+    let want: Vec<u8> = [251, 255, 191]
+    for raw in ["+/+/", "-_-_"] { assert Part { raw: .Some(raw.clone()) }.to_bytes() == .Some(want.clone()) }
+    for raw in ["dGNrMg==", "dGNrMg"] { assert Part { raw: .Some(raw.clone()) }.to_bytes() == .Some(std.bytes.of_str("tck2")) }
+    assert Part { raw: .Some("d G") }.to_bytes() is .None
+    assert Part.bytes(want, "a/b").to_bytes() == .Some(want)
+}
+
+test "times" {
+    assert timestamp(0) == "1970-01-01T00:00:00.000Z"
+    assert timestamp(1_761_647_400_007) == "2025-10-28T10:30:00.007Z"
+}

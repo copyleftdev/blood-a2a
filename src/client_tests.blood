@@ -1,0 +1,92 @@
+namespace a2a
+
+/// Every operation, with awkward values in every field.
+priv fn all_operations() -> Vec<Operation> {
+    let odd = "a/b c%2F&=é:cancel"
+    let message = Message {
+        message_id: "m", role: .User, task_id: odd.clone(), context_id: odd.clone(), metadata: "{\"k\":[1,null]}"
+        parts: [Part.text("hi \"x\""), Part.bytes([0, 255, 62], "image/png", "a.png"), Part.link("https://x.example/"), Part.json("x")]
+        extensions: ["urn:x"], reference_task_ids: ["t"]
+    }
+    let hook = TaskPushNotificationConfig {
+        id: "c", task_id: odd.clone(), url: "https://h.example/?a=b", token: "t"
+        authentication: .Some(AuthenticationInfo { scheme: "Bearer", credentials: "x" })
+    }
+    let send = SendMessageRequest {
+        message, metadata: "{\"a\":1}"
+        configuration: .Some(SendMessageConfiguration {
+            accepted_output_modes: ["text/plain"], history_length: .Some(0), return_immediately: true
+            task_push_notification_config: .Some(hook.clone())
+        })
+    }
+    let list = ListTasksRequest {
+        context_id: odd.clone(), status: .Some(.AuthRequired), page_size: .Some(7), page_token: "a+b=", history_length: .Some(0)
+        status_timestamp_after: "2025-10-28T10:30:00+02:00", include_artifacts: .Some(false)
+    }
+    [
+        .SendMessage(send.clone()), .SendStreamingMessage(send)
+        .GetTask(GetTaskRequest { id: odd.clone(), history_length: .Some(3) }), .GetTask(GetTaskRequest { id: "t" })
+        .ListTasks(list), .ListTasks(ListTasksRequest {})
+        .CancelTask(CancelTaskRequest { id: odd.clone(), metadata: "{\"why\":null}" })
+        .SubscribeToTask(SubscribeToTaskRequest { id: odd.clone() })
+        .CreateWebhook(hook)
+        .GetWebhook(GetTaskPushNotificationConfigRequest { task_id: odd.clone(), id: odd.clone() })
+        .ListWebhooks(ListTaskPushNotificationConfigsRequest { task_id: odd.clone(), page_size: 5, page_token: "x" })
+        .DeleteWebhook(DeleteTaskPushNotificationConfigRequest { task_id: odd.clone(), id: odd.clone() })
+        .GetExtendedAgentCard(GetExtendedAgentCardRequest {})
+    ]
+}
+
+test "what a client writes, a server reads back unchanged" {
+    for tenant in ["", "acme", "a b/c"] {
+        for op in all_operations() {
+            let want = op.for_tenant(tenant)
+            assert Operation.from_rpc(want.method(), want.params())? == want
+            assert Operation.from_rest(want.to_rest())? == want
+        }
+    }
+}
+
+test "choosing an interface" {
+    let card = sample_card()
+    let c = card.connect()?
+    assert c.binding is .JsonRpc && c.url == "https://agent.example"
+    card.supported_interfaces = [
+        AgentInterface { url: "https://g.example", protocol_binding: "GRPC", protocol_version: "1.0" }
+        AgentInterface { url: "https://o.example", protocol_binding: "JSONRPC", protocol_version: "0.3" }
+        AgentInterface { url: "https://r.example/v1/", protocol_binding: "HTTP+JSON", protocol_version: "1.0", tenant: "acme" }
+    ]
+    let r = card.connect()?
+    let sent = r.prepare(.GetTask(GetTaskRequest { id: "t", tenant: "ignored" }))
+    assert sent.url == "https://r.example/v1/acme/tasks/t" && sent.method == "GET"
+    assert sent.headers[0] == ("A2A-Version", "1.0")
+    card.supported_interfaces = card.supported_interfaces.slice(0, 2)
+    assert (try card.connect()).is_err()
+}
+
+test "every error arrives as it left" {
+    let c = Client { url: "https://a.example", binding: .JsonRpc }
+    let sent = c.prepare(.GetTask(GetTaskRequest { id: "t" }))
+    for k in KINDS {
+        let e = Error { kind: k, message: "why", field: "a.b", task_id: if k.reason().is_empty() { "" } else { "t" } }
+        if k != .Unavailable {
+            assert (try c.read<Task>(sent, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":${e.to_rpc()}}")).err() == .Some(e.clone())
+        }
+        if !k.reason().is_empty() { assert Error.from_rest(k.http_status(), e.to_rest()) == e }
+    }
+    assert Error.from_rest(502, "<html>").kind is .Internal
+    assert Error.from_rest(401, "").kind is .Unauthenticated
+}
+
+test "answers that aren't" {
+    let c = Client { url: "https://a.example", binding: .JsonRpc }
+    let sent = c.prepare(.GetTask(GetTaskRequest { id: "t" }))
+    let ok = "{\"id\":\"t\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}"
+    assert c.read<Task>(sent, 200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$ok}")?.id == "t"
+    for bad in ["", "{}", "{\"id\":2,\"result\":$ok}", "{\"id\":1,\"result\":{\"id\":\"t\"}}", "{\"id\":1,\"result\":[]}"] {
+        assert (try c.read<Task>(sent, 200, bad)).err() is .Some(e) && e.kind is .InvalidAgentResponse
+    }
+    for bad in ["{\"id\":1,\"result\":{}}", "{\"id\":1,\"result\":{\"task\":$ok,\"message\":{\"messageId\":\"m\",\"role\":\"ROLE_AGENT\",\"parts\":[]}}}"] {
+        assert (try c.read_event(sent, bad)).is_err()
+    }
+}

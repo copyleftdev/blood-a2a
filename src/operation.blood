@@ -1,0 +1,301 @@
+/// The eleven operations, and how each binding writes them: JSON-RPC (spec §9) and HTTP+JSON
+/// (spec §11). A server reads with these and a client writes with them.
+namespace a2a
+
+@derive(Eq, Show)
+pub enum Operation {
+    SendMessage(SendMessageRequest)
+    SendStreamingMessage(SendMessageRequest)
+    GetTask(GetTaskRequest)
+    ListTasks(ListTasksRequest)
+    CancelTask(CancelTaskRequest)
+    SubscribeToTask(SubscribeToTaskRequest)
+    CreateWebhook(TaskPushNotificationConfig)
+    GetWebhook(GetTaskPushNotificationConfigRequest)
+    ListWebhooks(ListTaskPushNotificationConfigsRequest)
+    DeleteWebhook(DeleteTaskPushNotificationConfigRequest)
+    GetExtendedAgentCard(GetExtendedAgentCardRequest)
+}
+
+/// The two bindings this package speaks. The third, gRPC, is not here.
+@derive(Copy, Eq, Show)
+pub enum Binding { JsonRpc, HttpJson }
+
+/// Its name in an [[AgentInterface]].
+pub fn Binding.name(b: Binding) -> str { if b is .JsonRpc { "JSONRPC" } else { "HTTP+JSON" } }
+
+/// An HTTP request line and body, without the parts that depend on the connection.
+@derive(Eq, Show)
+pub struct RestRequest {
+    /// `GET`, `POST` or `DELETE`.
+    pub method: str
+    /// Starts with `/`, and is relative to the interface's URL.
+    pub path: str
+    /// Without the `?`.
+    pub query: str = ""
+    pub body: str = ""
+}
+
+/// The JSON-RPC method name.
+pub fn Operation.method(o: Operation) -> str {
+    match o {
+        .SendMessage(_) => "SendMessage"
+        .SendStreamingMessage(_) => "SendStreamingMessage"
+        .GetTask(_) => "GetTask"
+        .ListTasks(_) => "ListTasks"
+        .CancelTask(_) => "CancelTask"
+        .SubscribeToTask(_) => "SubscribeToTask"
+        .CreateWebhook(_) => "CreateTaskPushNotificationConfig"
+        .GetWebhook(_) => "GetTaskPushNotificationConfig"
+        .ListWebhooks(_) => "ListTaskPushNotificationConfigs"
+        .DeleteWebhook(_) => "DeleteTaskPushNotificationConfig"
+        .GetExtendedAgentCard(_) => "GetExtendedAgentCard"
+    }
+}
+
+/// Whether the answer is a stream of [[StreamResponse]]s.
+pub fn Operation.is_stream(o: Operation) -> bool { o is .SendStreamingMessage(_) | .SubscribeToTask(_) }
+
+pub fn Operation.tenant(o: Operation) -> str {
+    match o {
+        .SendMessage(r) | .SendStreamingMessage(r) => r.tenant.clone()
+        .GetTask(r) => r.tenant.clone()
+        .ListTasks(r) => r.tenant.clone()
+        .CancelTask(r) => r.tenant.clone()
+        .SubscribeToTask(r) => r.tenant.clone()
+        .CreateWebhook(r) => r.tenant.clone()
+        .GetWebhook(r) => r.tenant.clone()
+        .ListWebhooks(r) => r.tenant.clone()
+        .DeleteWebhook(r) => r.tenant.clone()
+        .GetExtendedAgentCard(r) => r.tenant.clone()
+    }
+}
+
+/// The same operation for another tenant.
+pub fn Operation.for_tenant(o: Operation, tenant: str) -> Operation {
+    let t = tenant.clone()
+    match o.clone() {
+        .SendMessage(r) => { r.tenant = t; .SendMessage(r) }
+        .SendStreamingMessage(r) => { r.tenant = t; .SendStreamingMessage(r) }
+        .GetTask(r) => { r.tenant = t; .GetTask(r) }
+        .ListTasks(r) => { r.tenant = t; .ListTasks(r) }
+        .CancelTask(r) => { r.tenant = t; .CancelTask(r) }
+        .SubscribeToTask(r) => { r.tenant = t; .SubscribeToTask(r) }
+        .CreateWebhook(r) => { r.tenant = t; .CreateWebhook(r) }
+        .GetWebhook(r) => { r.tenant = t; .GetWebhook(r) }
+        .ListWebhooks(r) => { r.tenant = t; .ListWebhooks(r) }
+        .DeleteWebhook(r) => { r.tenant = t; .DeleteWebhook(r) }
+        .GetExtendedAgentCard(r) => { r.tenant = t; .GetExtendedAgentCard(r) }
+    }
+}
+
+/// The JSON-RPC `params`.
+pub fn Operation.params(o: Operation) -> str {
+    match o {
+        .SendMessage(r) | .SendStreamingMessage(r) => std.json.encode(r)
+        .GetTask(r) => std.json.encode(r)
+        .ListTasks(r) => std.json.encode(r)
+        .CancelTask(r) => std.json.encode(r)
+        .SubscribeToTask(r) => std.json.encode(r)
+        .CreateWebhook(r) => std.json.encode(r)
+        .GetWebhook(r) => std.json.encode(r)
+        .ListWebhooks(r) => std.json.encode(r)
+        .DeleteWebhook(r) => std.json.encode(r)
+        .GetExtendedAgentCard(r) => std.json.encode(r)
+    }
+}
+
+/// Reads a JSON-RPC call. Empty `params` stand for `{}`.
+pub fn Operation.from_rpc(method: str, params: str) -> Operation fails { Error } {
+    let p = if params.is_empty() { "{}" } else { params.clone() }
+    if !is_object(p) { fail Error.invalid("params", "Must be a JSON object") }
+    match method {
+        "SendMessage" => .SendMessage(decode<SendMessageRequest>(p)?)
+        "SendStreamingMessage" => .SendStreamingMessage(decode<SendMessageRequest>(p)?)
+        "GetTask" => .GetTask(decode<GetTaskRequest>(p)?)
+        "ListTasks" => .ListTasks(decode<ListTasksRequest>(p)?)
+        "CancelTask" => .CancelTask(decode<CancelTaskRequest>(p)?)
+        "SubscribeToTask" => .SubscribeToTask(decode<SubscribeToTaskRequest>(p)?)
+        "CreateTaskPushNotificationConfig" => .CreateWebhook(decode<TaskPushNotificationConfig>(p)?)
+        "GetTaskPushNotificationConfig" => .GetWebhook(decode<GetTaskPushNotificationConfigRequest>(p)?)
+        "ListTaskPushNotificationConfigs" => .ListWebhooks(decode<ListTaskPushNotificationConfigsRequest>(p)?)
+        "DeleteTaskPushNotificationConfig" => .DeleteWebhook(decode<DeleteTaskPushNotificationConfigRequest>(p)?)
+        "GetExtendedAgentCard" => .GetExtendedAgentCard(decode<GetExtendedAgentCardRequest>(p)?)
+        _ => fail Error.new(.MethodNotFound, "Method not found")
+    }
+}
+
+/// What a cancel request may carry in its body. The id is in the path.
+@derive(std.Json)
+priv struct CancelBody { @std.Json(omit_empty, raw) metadata: str = "" }
+
+priv fn no_route() -> Error { Error.new(.MethodNotFound, "No such operation") }
+
+priv fn unescape(s: str) -> str fails { Error } {
+    let out = ""
+    try { std.url.decode_segment(s, mut out)? } catch {
+        std.Malformed { .. } => fail Error.invalid("path", "Badly encoded")
+    }
+    out
+}
+
+priv fn query_int(name: str, value: str) -> i32 fails { Error } {
+    let n = std.num.parse_i64(value) ?? fail Error.invalid(name, "Must be a number")
+    if n < -2_147_483_648 || n > 2_147_483_647 { fail Error.invalid(name, "Out of range") }
+    n.to_i32()
+}
+
+/// The query of a GET, read into every field any operation has.
+priv struct Query {
+    list: ListTasksRequest = ListTasksRequest {}
+    page_size: i32 = 0
+}
+
+priv fn read_query(query: str) -> Query fails { Error } {
+    let q = Query {}
+    let at: u64 = 0
+    loop {
+        let p = try { std.url.next_param(query, mut at)? } catch {
+            NotFound {} => { break }
+            std.Malformed { .. } => fail Error.invalid("query", "Badly encoded")
+        }
+        let v = p.value.clone()
+        match p.key {
+            "contextId" | "context_id" => { q.list.context_id = v }
+            "status" => {
+                let s = std.json.decode<TaskState>(std.json.encode(v)) ?? fail Error.invalid("status", "Not a task state")
+                q.list.status = .Some(s)
+            }
+            "pageSize" | "page_size" => {
+                q.page_size = query_int("pageSize", v)?
+                q.list.page_size = .Some(q.page_size)
+            }
+            "pageToken" | "page_token" => { q.list.page_token = v }
+            "historyLength" | "history_length" => { q.list.history_length = .Some(query_int("historyLength", v)?) }
+            "statusTimestampAfter" | "status_timestamp_after" => { q.list.status_timestamp_after = v }
+            "includeArtifacts" | "include_artifacts" => {
+                if v != "true" && v != "false" { fail Error.invalid("includeArtifacts", "Must be true or false") }
+                q.list.include_artifacts = .Some(v == "true")
+            }
+            _ => {}
+        }
+    }
+    q
+}
+
+/// Matches the path after the tenant. `.None` when there's no such path.
+priv fn route(s: Vec<str>, r: RestRequest) -> Option<Operation> fails { Error } {
+    let get = r.method == "GET"
+    let post = r.method == "POST"
+    let n = s.len()
+    if n == 1 && s[0] == "message:send" && post { return .Some(.SendMessage(decode<SendMessageRequest>(r.body)?)) }
+    if n == 1 && s[0] == "message:stream" && post {
+        return .Some(.SendStreamingMessage(decode<SendMessageRequest>(r.body)?))
+    }
+    if n == 1 && s[0] == "extendedAgentCard" && get { return .Some(.GetExtendedAgentCard(GetExtendedAgentCardRequest {})) }
+    if n == 0 || s[0] != "tasks" { return .None }
+    if n == 1 && get { return .Some(.ListTasks(read_query(r.query)?.list)) }
+    if n == 2 && post && s[1].ends_with(":cancel") {
+        let id = unescape(s[1][0..s[1].len() - 7])?
+        let body = if r.body.trim().is_empty() { CancelBody {} } else { decode<CancelBody>(r.body)? }
+        return .Some(.CancelTask(CancelTaskRequest { id, metadata: body.metadata }))
+    }
+    // The protocol's definition says GET here and its text says POST, so both work.
+    if n == 2 && (get || post) && s[1].ends_with(":subscribe") {
+        return .Some(.SubscribeToTask(SubscribeToTaskRequest { id: unescape(s[1][0..s[1].len() - 10])? }))
+    }
+    if n == 2 && get {
+        let history_length = read_query(r.query)?.list.history_length
+        return .Some(.GetTask(GetTaskRequest { id: unescape(s[1])?, history_length }))
+    }
+    if n < 3 || s[2] != "pushNotificationConfigs" { return .None }
+    let task_id = unescape(s[1])?
+    if n == 3 && post {
+        let c = decode<TaskPushNotificationConfig>(r.body)?
+        c.task_id = task_id
+        return .Some(.CreateWebhook(c))
+    }
+    if n == 3 && get {
+        let q = read_query(r.query)?
+        let page = ListTaskPushNotificationConfigsRequest { task_id, page_size: q.page_size, page_token: q.list.page_token }
+        return .Some(.ListWebhooks(page))
+    }
+    if n != 4 { return .None }
+    let id = unescape(s[3])?
+    if get { return .Some(.GetWebhook(GetTaskPushNotificationConfigRequest { task_id, id })) }
+    if r.method == "DELETE" { return .Some(.DeleteWebhook(DeleteTaskPushNotificationConfigRequest { task_id, id })) }
+    .None
+}
+
+/// Reads an HTTP+JSON request. A tenant may come first in the path, or be in the body.
+pub fn Operation.from_rest(r: RestRequest) -> Operation fails { Error } {
+    let s: Vec<str> = []
+    for part in r.path.split("/") {
+        if !part.is_empty() { s.push(part.clone()) }
+    }
+    if route(s, r)? is .Some(op) { return op }
+    if s.len() < 2 { fail no_route() }
+    let tenant = unescape(s[0])?
+    let op = route(s.slice(1, s.len()), r)? ?? fail no_route()
+    op.for_tenant(tenant)
+}
+
+priv fn add_param(mut q: str, name: str, value: str) {
+    if value.is_empty() { return }
+    if !q.is_empty() { q.push("&") }
+    q.push("$name=${escape(value)}")
+}
+
+priv fn int_param(n: Option<i32>) -> str { if n is .Some(v) { "$v" } else { "" } }
+
+priv fn escape(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+priv fn to_get(path: str, move query: str) -> RestRequest { RestRequest { method: "GET", path: path.clone(), query } }
+
+priv fn to_post(path: str, move body: str) -> RestRequest { RestRequest { method: "POST", path: path.clone(), body } }
+
+/// Writes an HTTP+JSON request.
+pub fn Operation.to_rest(o: Operation) -> RestRequest {
+    let tenant = o.tenant()
+    let base = if tenant.is_empty() { "" } else { "/${escape(tenant)}" }
+    // The path carries the tenant, so the body doesn't repeat it.
+    let bare = o.for_tenant("")
+    match bare {
+        .SendMessage(r) => to_post("$base/message:send", std.json.encode(r))
+        .SendStreamingMessage(r) => to_post("$base/message:stream", std.json.encode(r))
+        .GetTask(r) => {
+            let q = ""
+            add_param(mut q, "historyLength", int_param(r.history_length))
+            to_get("$base/tasks/${escape(r.id)}", q)
+        }
+        .ListTasks(r) => {
+            let q = ""
+            add_param(mut q, "contextId", r.context_id)
+            if r.status is .Some(s) { add_param(mut q, "status", s.name()) }
+            add_param(mut q, "pageSize", int_param(r.page_size))
+            add_param(mut q, "pageToken", r.page_token)
+            add_param(mut q, "historyLength", int_param(r.history_length))
+            add_param(mut q, "statusTimestampAfter", r.status_timestamp_after)
+            if r.include_artifacts is .Some(b) { add_param(mut q, "includeArtifacts", if b { "true" } else { "false" }) }
+            to_get("$base/tasks", q)
+        }
+        .CancelTask(r) => to_post("$base/tasks/${escape(r.id)}:cancel", std.json.encode(CancelBody { metadata: r.metadata.clone() }))
+        .SubscribeToTask(r) => to_get("$base/tasks/${escape(r.id)}:subscribe", "")
+        .CreateWebhook(r) => to_post("$base/tasks/${escape(r.task_id)}/pushNotificationConfigs", std.json.encode(r))
+        .GetWebhook(r) => to_get("$base/tasks/${escape(r.task_id)}/pushNotificationConfigs/${escape(r.id)}", "")
+        .ListWebhooks(r) => {
+            let q = ""
+            if r.page_size != 0 { add_param(mut q, "pageSize", "${r.page_size}") }
+            add_param(mut q, "pageToken", r.page_token)
+            to_get("$base/tasks/${escape(r.task_id)}/pushNotificationConfigs", q)
+        }
+        .DeleteWebhook(r) => {
+            RestRequest { method: "DELETE", path: "$base/tasks/${escape(r.task_id)}/pushNotificationConfigs/${escape(r.id)}" }
+        }
+        .GetExtendedAgentCard(_) => to_get("$base/extendedAgentCard", "")
+    }
+}

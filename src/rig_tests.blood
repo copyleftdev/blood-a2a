@@ -1,0 +1,41 @@
+/// What the other tests share.
+namespace a2a
+
+pub fn sample_card() -> AgentCard {
+    AgentCard {
+        name: "Echo", description: "Repeats what you say", version: "1.0.0"
+        supported_interfaces: [
+            AgentInterface { url: "https://agent.example/", protocol_binding: "JSONRPC", protocol_version: "1.0" }
+            AgentInterface { url: "https://agent.example/rest", protocol_binding: "HTTP+JSON", protocol_version: "1.0" }
+        ]
+        capabilities: AgentCapabilities { streaming: .Some(true), push_notifications: .Some(true) }
+        default_input_modes: ["text/plain"]
+        default_output_modes: ["text/plain"]
+        skills: [AgentSkill { id: "echo", name: "Echo", description: "Repeats", tags: ["test"] }]
+    }
+}
+
+pub const T0: u64 = 1_800_000_000_000
+
+pub fn new_server() -> Server fails { Error } { Server.new(sample_card(), [1; 32])? }
+
+pub fn rpc_request(method: str, params: str) -> Request {
+    Request {
+        method: "POST", path: "/", content_type: "application/json", version: "1.0"
+        body: "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}"
+    }
+}
+
+pub fn say(text: str, extra: str = "") -> str {
+    "{\"message\":{\"messageId\":\"m\",\"role\":\"ROLE_USER\",\"parts\":[{\"text\":\"$text\"}]$extra}}"
+}
+
+/// The body of an answer that is ready now.
+pub fn reply_of(a: Answer) -> Reply {
+    match a {
+        .Reply(r) => r.clone()
+        .Open { .. } => Reply { status: 0, body: "still open" }
+    }
+}
+
+pub fn ask(mut s: Server, method: str, params: str) -> str { reply_of(s.handle(rpc_request(method, params), "", T0)).body }

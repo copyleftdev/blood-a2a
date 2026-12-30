@@ -1,0 +1,8 @@
+/// The Agent2Agent (A2A) protocol, version 1.0, without any I/O: it needs no permissions.
+/// `a2a_http` (github.com/copyleftdev/blood-a2a-http) puts it on the network.
+Package {
+    name: "a2a"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

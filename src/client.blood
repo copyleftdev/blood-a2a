@@ -1,0 +1,149 @@
+/// An A2A client without the network. It turns operations into HTTP requests for the agent a card
+/// describes, and HTTP responses back into answers.
+namespace a2a
+
+/// How to reach one agent.
+@derive(Eq, Show)
+pub struct Client {
+    /// The interface's URL, without a final `/`.
+    pub url: str
+    pub binding: Binding
+    /// The interface's tenant, sent with every request.
+    pub tenant: str = ""
+    /// Extension URIs to declare in every request.
+    pub extensions: Vec<str> = []
+    priv sent: u64 = 0
+}
+
+/// An HTTP request to make.
+@derive(Eq, Show)
+pub struct Outgoing {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: str
+    /// The JSON-RPC request id, or 0 with HTTP+JSON.
+    pub id: u64
+}
+
+/// Picks how to talk to the agent: the first interface in the card that this package speaks, as
+/// the agent lists the one it prefers first (spec §8.3).
+pub fn AgentCard.connect(card: AgentCard) -> Client fails { Error } {
+    for i in card.supported_interfaces {
+        if !is_supported(i.protocol_version) { continue }
+        for b in [Binding.JsonRpc, Binding.HttpJson] {
+            if i.protocol_binding == b.name() {
+                return Client { url: without_slash(i.url), binding: b, tenant: i.tenant.clone() }
+            }
+        }
+    }
+    fail Error.new(.VersionNotSupported, "The agent offers neither JSONRPC nor HTTP+JSON at version 1.0")
+}
+
+/// The request for `op`. The client's tenant replaces the operation's.
+pub fn Client.prepare(mut c: Client, op: Operation) -> Outgoing {
+    let o = op.for_tenant(c.tenant)
+    let headers: Vec<(str, str)> = [("A2A-Version", VERSION)]
+    if !c.extensions.is_empty() { headers.push(("A2A-Extensions", std.text.join(c.extensions, ", "))) }
+    if o.is_stream() { headers.push(("Accept", "text/event-stream")) }
+    match c.binding {
+        .JsonRpc => {
+            c.sent += 1
+            headers.push(("Content-Type", "application/json"))
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":${c.sent},\"method\":\"${o.method()}\",\"params\":${o.params()}}"
+            Outgoing { method: "POST", url: c.url.clone(), headers, body, id: c.sent }
+        }
+        .HttpJson => {
+            let r = o.to_rest()
+            if r.method == "POST" { headers.push(("Content-Type", MEDIA_TYPE)) }
+            let query = if r.query.is_empty() { "" } else { "?${r.query}" }
+            Outgoing { method: r.method, url: "${c.url}${r.path}$query", headers, body: r.body, id: 0 }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct RpcReply {
+    @std.Json(raw) id: str = "null"
+    @std.Json(omit_empty, raw) result: str = ""
+    @std.Json(omit_empty, raw) error: str = ""
+}
+
+priv fn bad_answer(why: str) -> Error { Error.new(.InvalidAgentResponse, why) }
+
+/// Unwraps a JSON-RPC response. `sent` 0 accepts any id.
+priv fn rpc_answer(sent: Outgoing, body: str) -> str fails { Error } {
+    let r = std.json.decode<RpcReply>(body) ?? fail bad_answer("The answer isn't a JSON-RPC response")
+    if !r.error.is_empty() { fail Error.from_rpc(r.error) }
+    if r.id != "${sent.id}" { fail bad_answer("The answer is to another request") }
+    if r.result.is_empty() { fail bad_answer("The answer has neither result nor error") }
+    r.result
+}
+
+priv fn read_answer<T: std.Json>(text: str) -> T fails { Error } {
+    try { decode<T>(text)? } catch {
+        Error { message, field, .. } => fail Error { kind: .InvalidAgentResponse, message, field }
+    }
+}
+
+/// Reads the answer to `sent`: a [[SendMessageResponse]] for a send, a [[Task]] for `GetTask` and
+/// `CancelTask`, and so on. Fails with the agent's error when it reports one.
+pub fn Client.read<T: std.Json>(c: Client, sent: Outgoing, status: u16, body: str) -> T fails { Error } {
+    match c.binding {
+        .JsonRpc => {
+            if status != 200 && !is_object(body) { fail Error.from_rest(status, body) }
+            read_answer<T>(rpc_answer(sent, body)?)?
+        }
+        .HttpJson => {
+            if status < 200 || status > 299 { fail Error.from_rest(status, body) }
+            read_answer<T>(body)?
+        }
+    }
+}
+
+/// Reads the `data` of one event of a stream.
+pub fn Client.read_event(c: Client, sent: Outgoing, data: str) -> StreamResponse fails { Error } {
+    let text = if c.binding is .JsonRpc { rpc_answer(sent, data)? } else { data.clone() }
+    let r = read_answer<StreamResponse>(text)?
+    r.check()?
+    r
+}
+
+/// Reads the body of a push notification, which is one event.
+pub fn read_notification(body: str) -> StreamResponse fails { Error } {
+    let r = decode<StreamResponse>(body)?
+    r.check()?
+    r
+}
+
+/// Exactly one member must be set.
+pub fn StreamResponse.check(r: StreamResponse) fails { Error } {
+    let n: u64 = 0
+    if r.task is .Some(_) { n += 1 }
+    if r.message is .Some(_) { n += 1 }
+    if r.status_update is .Some(_) { n += 1 }
+    if r.artifact_update is .Some(_) { n += 1 }
+    if n != 1 { fail bad_answer("An event must be one of task, message, statusUpdate or artifactUpdate") }
+}
+
+/// Exactly one member must be set.
+pub fn SendMessageResponse.check(r: SendMessageResponse) fails { Error } {
+    if r.task.is_some() == r.message.is_some() { fail bad_answer("The answer must be a task or a message") }
+}
+
+/// Follows a stream: adds an update to the client's copy of the task.
+pub fn Task.apply(mut t: Task, r: StreamResponse) {
+    if r.task is .Some(x) { t = x.clone() }
+    if r.status_update is .Some(u) {
+        if t.status.message.clone() is .Some(old) { t.history.push(old) }
+        t.status = u.status.clone()
+    }
+    if r.artifact_update is .Some(u) {
+        let known = t.artifacts.find_index { x => x.artifact_id == u.artifact.artifact_id }
+        match known {
+            .Some(i) if u.append => for p in u.artifact.parts { t.artifacts[i].parts.push(p.clone()) }
+            .Some(i) => { t.artifacts[i] = u.artifact.clone() }
+            .None => t.artifacts.push(u.artifact.clone())
+        }
+    }
+}

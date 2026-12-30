@@ -1,0 +1,117 @@
+/// Rules the JSON shape alone doesn't express.
+namespace a2a
+
+priv fn check_object(text: str, field: str) fails { Error } {
+    if !text.is_empty() && !is_object(text) { fail Error.invalid(field, "Must be a JSON object") }
+}
+
+/// A `google.protobuf.Struct` field and an id are both easy to get wrong from outside.
+priv fn check_id(id: str, field: str) fails { Error } {
+    if id.is_empty() { fail Error.invalid(field, "$field is required") }
+}
+
+/// Whether `p` holds exactly one kind of content and that content is well formed. `field` is the
+/// name to report, such as `message.parts[0]`.
+pub fn Part.check(p: Part, field: str = "part") fails { Error } {
+    if content_count(p) != 1 { fail Error.invalid(field, "Exactly one of text, raw, url or data must be set") }
+    if p.raw is .Some(_) && p.to_bytes() is .None { fail Error.invalid("$field.raw", "Must be base64") }
+    check_object(p.metadata, "$field.metadata")?
+}
+
+priv fn check_parts(parts: Vec<Part>, field: str) fails { Error } {
+    if parts.is_empty() { fail Error.invalid(field, "At least one part is required") }
+    for i in 0..parts.len() { parts[i].check("$field[$i]")? }
+}
+
+pub fn Message.check(m: Message, field: str = "message") fails { Error } {
+    if m.message_id.is_empty() { fail Error.invalid("$field.messageId", "messageId is required") }
+    if m.role is .Unspecified { fail Error.invalid("$field.role", "role is required") }
+    check_parts(m.parts, "$field.parts")?
+    check_object(m.metadata, "$field.metadata")?
+}
+
+pub fn Artifact.check(a: Artifact, field: str = "artifact") fails { Error } {
+    if a.artifact_id.is_empty() { fail Error.invalid("$field.artifactId", "artifactId is required") }
+    check_parts(a.parts, "$field.parts")?
+    check_object(a.metadata, "$field.metadata")?
+}
+
+priv fn check_webhook(c: TaskPushNotificationConfig, field: str) fails { Error } {
+    let u = std.url.parse(c.url) ?? fail Error.invalid("$field.url", "Must be a URL")
+    if u.scheme != "https" && u.scheme != "http" { fail Error.invalid("$field.url", "Must be an HTTP URL") }
+    // These become header lines, so a line break in one would add headers of the caller's choice.
+    if !is_header_text(c.token) { fail Error.invalid("$field.token", "Must be printable ASCII") }
+    if c.authentication is .Some(a) {
+        if a.scheme.is_empty() || a.scheme.contains(" ") || !is_header_text(a.scheme) {
+            fail Error.invalid("$field.authentication.scheme", "Must be one word")
+        }
+        if !is_header_text(a.credentials) {
+            fail Error.invalid("$field.authentication.credentials", "Must be printable ASCII")
+        }
+    }
+}
+
+priv fn is_header_text(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32 || b > 126 { return false }
+    }
+    true
+}
+
+priv fn check_history_length(n: Option<i32>, field: str) fails { Error } {
+    if n is .Some(v) && v < 0 { fail Error.invalid(field, "Must not be negative") }
+}
+
+pub fn SendMessageRequest.check(r: SendMessageRequest) fails { Error } {
+    r.message.check()?
+    check_object(r.metadata, "metadata")?
+    if r.configuration is .Some(c) {
+        check_history_length(c.history_length, "configuration.historyLength")?
+        if c.task_push_notification_config is .Some(p) {
+            check_webhook(p, "configuration.taskPushNotificationConfig")?
+        }
+    }
+}
+
+/// Whether `offered` (such as `image/png` or `text/plain; charset=utf-8`) is one of `modes`, which
+/// may use `*/*` and `image/*`. `text` and `data`, which some cards use, mean any text and JSON.
+priv fn mode_matches(modes: Vec<str>, offered: str) -> bool {
+    let want = std.text.ascii_lower_str(offered.split(";")[0].trim())
+    for m in modes {
+        let mode = std.text.ascii_lower_str(m.split(";")[0].trim())
+        if mode == want || mode == "*/*" { return true }
+        if mode == "text" && want.starts_with("text/") { return true }
+        if mode == "data" && want == "application/json" { return true }
+        if mode.ends_with("/*") && want.starts_with(mode[0..mode.len() - 1]) { return true }
+    }
+    false
+}
+
+/// Refuses parts whose declared media type isn't in `modes`. A part that declares none is let
+/// through: the protocol gives it no default.
+priv fn check_modes(m: Message, modes: Vec<str>) fails { Error } {
+    for p in m.parts {
+        if !p.media_type.is_empty() && !mode_matches(modes, p.media_type) {
+            fail Error.new(.ContentTypeNotSupported, "This agent doesn't accept ${p.media_type}")
+        }
+    }
+}
+
+/// Whether the card can be published: the mistakes that would make clients refuse it.
+pub fn AgentCard.check(c: AgentCard) fails { Error } {
+    if c.name.is_empty() { fail Error.invalid("name", "name is required") }
+    if c.version.is_empty() { fail Error.invalid("version", "version is required") }
+    if c.supported_interfaces.is_empty() {
+        fail Error.invalid("supportedInterfaces", "At least one interface is required")
+    }
+    for i in 0..c.supported_interfaces.len() {
+        let f = c.supported_interfaces[i].clone()
+        let field = "supportedInterfaces[$i]"
+        if (try std.url.parse(f.url)).is_err() { fail Error.invalid("$field.url", "Must be an absolute URL") }
+        if f.protocol_binding.is_empty() { fail Error.invalid("$field.protocolBinding", "protocolBinding is required") }
+        if f.protocol_version.is_empty() { fail Error.invalid("$field.protocolVersion", "protocolVersion is required") }
+    }
+    if c.default_input_modes.is_empty() { fail Error.invalid("defaultInputModes", "At least one mode is required") }
+    if c.default_output_modes.is_empty() { fail Error.invalid("defaultOutputModes", "At least one mode is required") }
+    if c.skills.is_empty() { fail Error.invalid("skills", "At least one skill is required") }
+}

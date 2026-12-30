@@ -1,0 +1,123 @@
+namespace a2a
+
+/// One open request and all it has said so far.
+priv struct Reader { ticket: Ticket, said: Vec<str>, over: bool }
+
+/// Runs random requests, agent reports, disconnects and cancellations against a small book, and
+/// checks after each step what must always hold.
+test "whatever happens, streams stay in order and finished tasks stay finished" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let b = Book.new([3; 32], Limits { max_tasks: 6, max_queue_per_task: 2 })
+    let jobs: Vec<Job> = []
+    let readers: Vec<Reader> = []
+    let finished: Map<str, str> = Map.new()
+    let now = T0
+    let opened: u64 = 0
+    let ended: u64 = 0
+    for step in 0..1500 {
+        now += r.below(3)
+        let some_task = if jobs.is_empty() { "none" } else { jobs[r.below(jobs.len())].task_id.clone() }
+        match r.below(8) {
+            0 | 1 => {
+                let m = Message.user("m$step", "s$step")
+                if r.below(3) > 0 { m.task_id = some_task }
+                let q = SendMessageRequest { message: m }
+                if (try b.open(Scope {}, q, [], r.below(2) == 0, now)) is .Ok(t) {
+                    opened += 1
+                    readers.push(Reader { ticket: t, said: [], over: false })
+                }
+            }
+            2 => {
+                if (try b.subscribe(Scope {}, some_task)) is .Ok(t) { readers.push(Reader { ticket: t, said: [], over: false }) }
+            }
+            3 => { let _ = try b.cancel(Scope {}, CancelTaskRequest { id: some_task }, now) }
+            4 if !readers.is_empty() => {
+                let gone = readers.remove(r.below(readers.len()))?
+                b.close(gone.ticket)
+            }
+            _ if !jobs.is_empty() => {
+                let j = jobs[r.below(jobs.len())].clone()
+                let state: TaskState = match r.below(6) {
+                    0 => .Completed
+                    1 => .InputRequired
+                    2 => .Failed
+                    _ => .Working
+                }
+                match r.below(4) {
+                    0 => { let _ = try b.artifact(j, Artifact.new("a", [Part.text("x")]), if r.below(2) == 0 { .Whole } else { .More }) }
+                    1 => b.finish(j, now)
+                    2 => { let _ = try b.reply(j, Message.agent("m")) }
+                    _ => { let _ = try b.status(j, state, .None, now) }
+                }
+            }
+            _ => {}
+        }
+        for j in b.take_jobs() { jobs.push(j.clone()) }
+        // Someone gives up on old tasks, or paused ones would fill the book and nothing would happen.
+        while jobs.len() > 8 {
+            let old = jobs.remove(0)?
+            let _ = try b.cancel(Scope {}, CancelTaskRequest { id: old.task_id }, now)
+        }
+
+        for i in 0..readers.len() {
+            loop {
+                match b.poll(mut readers[i].ticket) {
+                    .Send { text, last } => {
+                        assert !readers[i].over
+                        readers[i].said.push(text)
+                        readers[i].over = last
+                    }
+                    .End => {
+                        assert readers[i].over
+                        break
+                    }
+                    .Wait => {
+                        assert !readers[i].over
+                        break
+                    }
+                }
+            }
+            if readers[i].ticket.stream && !readers[i].said.is_empty() {
+                let first = std.json.decode<StreamResponse>(readers[i].said[0])?
+                assert first.task is .Some(_) || first.message is .Some(_) && readers[i].said.len() == 1
+            }
+        }
+        let i: u64 = 0
+        while i < readers.len() {
+            if readers[i].over {
+                ended += 1
+                let done = readers.remove(i)?
+                b.close(done.ticket)
+            } else {
+                i += 1
+            }
+        }
+
+        assert b.len() <= 6
+        b.entries.for_each { id, e =>
+            let open: u64 = 0
+            for x in readers { if x.ticket.task_id == id { open += 1 } }
+            assert e.readers == open && (open > 0 || e.events.is_empty())
+            assert e.running == 0 || !e.task.status.state.is_terminal()
+            assert e.queue.len() <= 2 && !e.direct || e.direct && open > 0
+            if e.task.status.state.is_terminal() {
+                let is = std.json.encode(e.task)
+                if finished.lookup(id) is .Some(was) { assert is == was }
+                finished.insert(id.clone(), is)
+            }
+        }
+    }
+    // The run did something.
+    assert opened > 20 && ended > 20 && finished.len() > 20
+}
+
+test "ids don't repeat and look like UUIDs" {
+    let b = Book.new([3; 32])
+    let seen: Set<str> = Set.new()
+    for _ in 0..1000 {
+        let id = b.new_id()
+        assert id.len() == 36 && id.split("-").len() == 5 && seen.insert(id)
+    }
+    let other = Book.new([4; 32])
+    assert !seen.contains(other.new_id())
+}

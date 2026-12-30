@@ -1,0 +1,377 @@
+/// An A2A server without the network. Give it each HTTP request; it answers at once, or hands back
+/// a [[Call]] to ask again whenever something changed.
+namespace a2a
+
+/// An HTTP request, as far as the protocol cares.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str
+    /// Starts with `/`. Still percent-encoded.
+    pub path: str
+    /// Without the `?`.
+    pub query: str = ""
+    pub body: str = ""
+    pub content_type: str = ""
+    /// The `A2A-Version` header, or `""`.
+    pub version: str = ""
+    /// The `A2A-Extensions` header, or `""`.
+    pub extensions: str = ""
+    /// The `If-None-Match` header, or `""`.
+    pub if_none_match: str = ""
+}
+
+/// An HTTP response.
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    pub content_type: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+}
+
+/// A request that is still being answered.
+pub struct Call {
+    pub ticket: Ticket
+    priv binding: Binding
+    /// The JSON-RPC request id, as JSON.
+    priv id: str
+}
+
+pub enum Answer {
+    Reply(Reply)
+    /// Send `head` now. Its body comes from [[Server.poll]].
+    Open { head: Reply, call: Call }
+}
+
+pub struct Server {
+    pub book: Book
+    priv card: AgentCard
+    priv card_text: str
+    priv etag: str
+    priv extended: Option<AgentCard>
+    priv modes: Vec<str>
+    /// Where each binding is mounted, without a final `/`. `.None` when the card doesn't offer it.
+    priv rpc: Option<str>
+    priv rest: Option<str>
+    /// How long clients may keep the card, in seconds. An hour unless set: chosen, not measured.
+    pub card_max_age: u64
+}
+
+priv fn mount(card: AgentCard, b: Binding) -> Option<str> {
+    for i in card.supported_interfaces {
+        if i.protocol_binding != b.name() || !is_supported(i.protocol_version) { continue }
+        let u = std.url.parse(i.url) ?? continue
+        return .Some(without_slash(u.path))
+    }
+    .None
+}
+
+priv fn without_slash(path: str) -> str {
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    path[0..end].clone()
+}
+
+/// Whether `v` is protocol version 1.0. Patch numbers don't count (spec §3.6).
+priv fn is_supported(v: str) -> bool { v == "1.0" || v.starts_with("1.0.") }
+
+/// Serves `card` at the paths its interfaces name. `extended` is the card for callers who signed
+/// in; the capability `extended_agent_card` announces it. `seed` is for [[Book.new]].
+pub fn Server.new(
+    card: AgentCard, seed: [u8; 32], extended: Option<AgentCard> = .None, limits: Limits = Limits {},
+) -> Server fails { Error } {
+    card.check()?
+    if extended is .Some(x) { x.check()? }
+    let modes = card.default_input_modes.clone()
+    for s in card.skills {
+        for m in s.input_modes { modes.push(m.clone()) }
+    }
+    let rpc = mount(card, .JsonRpc)
+    let rest = mount(card, .HttpJson)
+    if rpc is .None && rest is .None {
+        fail Error.invalid("supportedInterfaces", "None is JSONRPC or HTTP+JSON at version 1.0")
+    }
+    let text = std.json.encode(card)
+    Server {
+        book: Book.new(seed, limits), card: card.clone(), extended: extended.clone(), modes, rpc, rest
+        etag: "\"${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))}\"", card_text: text
+        card_max_age: 3600
+    }
+}
+
+pub fn Server.card(s: Server) -> AgentCard { s.card.clone() }
+
+priv fn json_reply(b: Binding, id: str, result: str) -> Reply {
+    match b {
+        .JsonRpc => Reply { status: 200, content_type: "application/json", body: rpc_result(id, result) }
+        .HttpJson => Reply { status: 200, content_type: MEDIA_TYPE, body: result.clone() }
+    }
+}
+
+priv fn rpc_result(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+priv fn error_reply(b: Binding, id: str, e: Error) -> Reply {
+    match b {
+        .JsonRpc => {
+            // JSON-RPC errors travel in a successful HTTP response, except for what HTTP
+            // clients act on themselves.
+            let status: u16 = if e.kind is .Unauthenticated | .PermissionDenied { e.kind.http_status() } else { 200 }
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":${e.to_rpc()}}"
+            Reply { status, content_type: "application/json", body }
+        }
+        .HttpJson => Reply { status: e.kind.http_status(), content_type: MEDIA_TYPE, body: e.to_rest() }
+    }
+}
+
+/// Which binding a path belongs to, with the path inside it.
+priv fn Server.locate(s: Server, r: Request) -> Option<(Binding, str)> {
+    if s.rpc.clone() is .Some(base) && without_slash(r.path) == base && r.method == "POST" {
+        return .Some((.JsonRpc, ""))
+    }
+    let base = s.rest.clone() ?? return .None
+    if r.path.starts_with("$base/") { return .Some((.HttpJson, r.path[base.len()..r.path.len()].clone())) }
+    .None
+}
+
+/// The answer to a request the host turned away, in the form its binding uses. `e` is usually
+/// [[Error.Kind.Unauthenticated]] or [[Error.Kind.PermissionDenied]].
+pub fn Server.refuse(s: Server, r: Request, e: Error) -> Reply {
+    let binding: Binding = if s.locate(r) is .Some(at) { at.0 } else { .HttpJson }
+    let id = "null"
+    if binding is .JsonRpc && read_call(r.body) is .Ok(c) { id = c.id }
+    s.challenge(error_reply(binding, id, e))
+}
+
+/// HTTP requires a 401 to say how to sign in: the way the card declares, or else a bearer token.
+priv fn Server.challenge(s: Server, r: Reply) -> Reply {
+    let out = r.clone()
+    if r.status != 401 { return out }
+    let scheme = "Bearer"
+    s.card.security_schemes.for_each { _, x =>
+        if x.http_auth_security_scheme is .Some(h) { scheme = h.scheme.clone() }
+    }
+    out.headers.push(("WWW-Authenticate", scheme))
+    out
+}
+
+/// Whether `r` asks for the public card, which needs no caller.
+pub fn Request.is_card(r: Request) -> bool { r.path == CARD_PATH }
+
+priv fn Server.serve_card(s: Server, r: Request) -> Reply {
+    if r.method != "GET" && r.method != "HEAD" {
+        return Reply { status: 405, headers: [("Allow", "GET, HEAD")] }
+    }
+    let headers: Vec<(str, str)> = [("Cache-Control", "public, max-age=${s.card_max_age}"), ("ETag", s.etag.clone())]
+    for tag in r.if_none_match.split(",") {
+        let t = tag.trim()
+        if t == "*" || t == s.etag || t == "W/${s.etag}" { return Reply { status: 304, headers } }
+    }
+    Reply { status: 200, content_type: "application/json", headers, body: s.card_text.clone() }
+}
+
+/// A JSON-RPC request, before its params are read.
+priv struct RpcCall { id: str, method: str, params: str, problem: str }
+
+/// Fails `Parse` when it isn't JSON. A `problem` means it's JSON but not a request.
+priv fn read_call(body: str) -> Result<RpcCall, Error> {
+    let bad = Error.new(.Parse, "Invalid JSON payload")
+    let v = std.json.Value.parse(body) ?? return .Err(bad)
+    let call = RpcCall { id: "null", method: "", params: "", problem: "" }
+    if !v.is_object() {
+        call.problem = "The request must be one JSON object"
+        return .Ok(call)
+    }
+    let has_id = false
+    let version = ""
+    try {
+        let c = std.json.Cursor.new(body)
+        while c.next_field()? is .Some(f) {
+            let raw = std.text.from_utf8_slice(f.value.raw()?) ?? ""
+            let kind = f.value.kind()?
+            match f.key_str()? {
+                "id" => {
+                    has_id = kind is .Str | .Number | .Null
+                    if has_id { call.id = raw }
+                }
+                "jsonrpc" => { if kind is .Str { version = f.value.as_str()? } }
+                "method" => { if kind is .Str { call.method = f.value.as_str()? } }
+                "params" => { if !(kind is .Null) { call.params = raw } }
+                _ => {}
+            }
+        }
+    } catch { std.json.Bad { .. } => { return .Err(bad) } }
+    if version != "2.0" {
+        call.problem = "jsonrpc must be \"2.0\""
+    } else if !has_id {
+        // Every operation has an answer, so a request without an id has nowhere to send it.
+        call.problem = "id must be a string or a number"
+    } else if call.method.is_empty() {
+        call.problem = "method is required"
+    }
+    .Ok(call)
+}
+
+priv fn read_extensions(header: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in header.split(",") {
+        let uri = part.trim()
+        if !uri.is_empty() && !out.contains(uri) { out.push(uri) }
+    }
+    out
+}
+
+/// Checks what applies to every operation: version, media type and required extensions.
+priv fn Server.check_request(s: Server, r: Request, asked: Vec<str>) fails { Error } {
+    let version = r.version.trim()
+    if version.is_empty() { version = std.url.query_param(r.query, "A2A-Version") ?? "" }
+    if !is_supported(version) {
+        let name = if version.is_empty() { "0.3 (assumed, as there was no A2A-Version)" } else { version }
+        fail Error.new(.VersionNotSupported, "Version $name is not supported. This agent speaks $VERSION")
+    }
+    let kind = std.text.ascii_lower_str(r.content_type.split(";")[0].trim())
+    let is_json = kind == "application/json" || kind == MEDIA_TYPE || kind.is_empty() && r.body.is_empty()
+    if r.method == "POST" && !is_json {
+        fail Error.new(.ContentTypeNotSupported, "Content-Type must be application/json or $MEDIA_TYPE")
+    }
+    for x in s.card.capabilities.extensions {
+        if x.required && !asked.contains(x.uri) {
+            fail Error.new(.ExtensionSupportRequired, "This agent requires the extension ${x.uri}")
+        }
+    }
+}
+
+/// Answers `r`. `caller` says who is asking, as the host established it, or is empty. `now` is the
+/// time in Unix milliseconds.
+pub fn Server.handle(mut s: Server, r: Request, caller: str, now: u64) -> Answer {
+    if r.is_card() { return .Reply(s.serve_card(r)) }
+    let .Some(at) = s.locate(r) else {
+        return .Reply(error_reply(.HttpJson, "", Error.new(.MethodNotFound, "No such operation")))
+    }
+    let binding = at.0
+    let call = RpcCall { id: "null", method: "", params: "", problem: "" }
+    if binding is .JsonRpc {
+        match read_call(r.body) {
+            .Ok(c) => { call = c }
+            .Err(e) => { return .Reply(error_reply(binding, "null", e)) }
+        }
+    }
+    let asked = read_extensions(r.extensions)
+    let answer: Answer = try {
+        s.check_request(r, asked)?
+        let op = match binding {
+            .JsonRpc => {
+                if !call.problem.is_empty() { fail Error.new(.InvalidRequest, call.problem) }
+                Operation.from_rpc(call.method, call.params)?
+            }
+            .HttpJson => {
+                Operation.from_rest(RestRequest { method: r.method.clone(), path: at.1.clone(), query: r.query.clone(), body: r.body.clone() })?
+            }
+        }
+        s.perform(op, caller, asked, binding, call.id, now)?
+    } catch {
+        Error { kind, message, field, task_id } => {
+            .Reply(s.challenge(error_reply(binding, call.id, Error { kind, message, field, task_id })))
+        }
+    }
+    let active: Vec<str> = []
+    for x in s.card.capabilities.extensions {
+        if asked.contains(x.uri) { active.push(x.uri.clone()) }
+    }
+    if active.is_empty() { return answer }
+    let header = ("A2A-Extensions", std.text.join(active, ", "))
+    match answer {
+        .Reply(p) => { p.headers.push(header); .Reply(p) }
+        .Open { head, call } => { head.headers.push(header); .Open { head, call } }
+    }
+}
+
+priv fn Server.need_streaming(s: Server) fails { Error } {
+    if s.card.capabilities.streaming != .Some(true) {
+        fail Error.new(.UnsupportedOperation, "This agent doesn't stream")
+    }
+}
+
+priv fn Server.need_webhooks(s: Server) fails { Error } {
+    if s.card.capabilities.push_notifications != .Some(true) {
+        fail Error.new(.PushNotificationNotSupported, "This agent doesn't send push notifications")
+    }
+}
+
+priv fn open_answer(binding: Binding, id: str, move ticket: Ticket) -> Answer {
+    let head = Reply { status: 200 }
+    if ticket.stream {
+        head.content_type = "text/event-stream"
+        head.headers.push(("Cache-Control", "no-cache"))
+    } else {
+        head.content_type = if binding is .JsonRpc { "application/json" } else { MEDIA_TYPE }
+    }
+    .Open { head, call: Call { ticket, binding, id: id.clone() } }
+}
+
+priv fn Server.perform(
+    mut s: Server, op: Operation, caller: str, asked: Vec<str>, binding: Binding, id: str, now: u64,
+) -> Answer fails { Error } {
+    let scope = Scope { caller: caller.clone(), tenant: op.tenant() }
+    let result = match op {
+        .SendMessage(r) | .SendStreamingMessage(r) => {
+            let stream = op.is_stream()
+            if stream { s.need_streaming()? }
+            r.check()?
+            if r.message.role != .User { fail Error.invalid("message.role", "Must be ROLE_USER") }
+            if r.configuration is .Some(c) && c.task_push_notification_config is .Some(_) { s.need_webhooks()? }
+            check_modes(r.message, s.modes)?
+            let ticket = s.book.open(scope, r, asked, stream, now)?
+            return open_answer(binding, id, move ticket)
+        }
+        .SubscribeToTask(r) => {
+            s.need_streaming()?
+            check_id(r.id, "id")?
+            let ticket = s.book.subscribe(scope, r.id)?
+            return open_answer(binding, id, move ticket)
+        }
+        .GetTask(r) => std.json.encode(s.book.get(scope, r)?)
+        .ListTasks(r) => std.json.encode(s.book.list(scope, r)?)
+        .CancelTask(r) => std.json.encode(s.book.cancel(scope, r, now)?)
+        .CreateWebhook(r) => {
+            s.need_webhooks()?
+            std.json.encode(s.book.create_webhook(scope, r)?)
+        }
+        .GetWebhook(r) => {
+            s.need_webhooks()?
+            std.json.encode(s.book.get_webhook(scope, r)?)
+        }
+        .ListWebhooks(r) => {
+            s.need_webhooks()?
+            std.json.encode(s.book.list_webhooks(scope, r)?)
+        }
+        .DeleteWebhook(r) => {
+            s.need_webhooks()?
+            s.book.delete_webhook(scope, r)?
+            "{}"
+        }
+        .GetExtendedAgentCard(_) => {
+            if s.card.capabilities.extended_agent_card != .Some(true) {
+                fail Error.new(.UnsupportedOperation, "This agent has no extended card")
+            }
+            if caller.is_empty() { fail Error.new(.Unauthenticated, "Sign in to see the extended card") }
+            let .Some(card) = s.extended.clone() else {
+                fail Error.new(.ExtendedAgentCardNotConfigured, "The extended card is not configured")
+            }
+            std.json.encode(card)
+        }
+    }
+    .Reply(json_reply(binding, id, result))
+}
+
+/// The next piece of an open answer's body, ready to write to the client.
+pub fn Server.poll(s: Server, mut c: Call) -> Step {
+    match s.book.poll(mut c.ticket) {
+        .Send { text, last } => {
+            let body = if c.binding is .JsonRpc { rpc_result(c.id, text) } else { text }
+            .Send { text: if c.ticket.stream { "data: $body\n\n" } else { body }, last }
+        }
+        other => other
+    }
+}
+
+/// Ends an open answer: after its last piece, or when the client went away. Call it once.
+pub fn Server.close(mut s: Server, move c: Call) { s.book.close(c.ticket) }
