@@ -13,7 +13,7 @@ own transport.
 ## Add it
 
 ```sh
-blood pkg add github:copyleftdev/blood-a2a@v0.1.0
+blood pkg add github:copyleftdev/blood-a2a@v0.1.0 --name=a2a
 ```
 
 ## What's in it
